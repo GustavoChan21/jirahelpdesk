@@ -17250,3 +17250,22 @@ revoke all on function private.normalize_knowledge_blocks_v3(jsonb,text) from pu
 grant execute on function private.normalize_knowledge_blocks_v3(jsonb,text) to authenticated;
 notify pgrst,'reload schema';
 commit;
+
+create or replace function private.is_allowed_jira_evidence_name(p_name text)
+returns boolean language plpgsql stable security invoker set search_path=public,private,pg_temp as $$
+declare v_workspace uuid; v_scope text; v_ext text; v_allowed jsonb;
+begin
+ v_scope:=lower(split_part(coalesce(p_name,''),'/',2));
+ v_ext:=substring(lower(coalesce(p_name,'')) from '\.([a-z0-9]{1,16})$');
+ if v_ext is null or v_ext in ('html','htm','svgz','exe','msi','dll','bat','cmd','com','scr','ps1','vbs','hta','apk','jar','sh') then return false; end if;
+ if v_scope='knowledge' then return v_ext in ('jpg','jpeg','png','webp','gif'); end if;
+ if v_scope not in ('tickets','sprints','helpdesk') then return false; end if;
+ v_workspace:=split_part(p_name,'/',1)::uuid;
+ select attachment_extensions into v_allowed from public.workspace_settings where workspace_id=v_workspace;
+ if not found then return false; end if;
+ return jsonb_typeof(v_allowed)='array' and v_allowed ? v_ext;
+exception when invalid_text_representation then return false;
+end $$;
+revoke all on function private.is_allowed_jira_evidence_name(text) from public,anon;
+grant execute on function private.is_allowed_jira_evidence_name(text) to authenticated;
+notify pgrst,'reload schema';
