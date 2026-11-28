@@ -17325,3 +17325,40 @@ returns table(user_id uuid,full_name text,email text,job_title text) language sq
 revoke all on function public.search_mention_candidates_v2(text,uuid,text) from public,anon;
 grant execute on function public.search_mention_candidates_v2(text,uuid,text) to authenticated;
 notify pgrst,'reload schema';
+
+-- v17.30.21 profile description and SOP template identifiers
+alter table public.profiles add column if not exists position_description text not null default '';
+do $ddl$ begin
+ if not exists(select 1 from pg_constraint where conrelid='public.profiles'::regclass and conname='profiles_position_description_length') then
+  alter table public.profiles add constraint profiles_position_description_length check (char_length(position_description)<=1000);
+ end if;
+end $ddl$;
+create or replace function private.search_mention_candidates_v3_impl(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text)
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if auth.uid() is null then raise exception 'Authentication required' using errcode='42501'; end if;
+ return query select c.user_id,c.full_name,c.email,c.job_title,coalesce(p.position_description,'')
+ from private.search_mention_candidates_v2_impl(p_entity_type,p_entity_id,p_query) c
+ join public.profiles p on p.id=c.user_id;
+end $$;
+revoke all on function private.search_mention_candidates_v3_impl(text,uuid,text) from public,anon;
+grant execute on function private.search_mention_candidates_v3_impl(text,uuid,text) to authenticated;
+create or replace function public.search_mention_candidates_v3(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text)
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+select * from private.search_mention_candidates_v3_impl(p_entity_type,p_entity_id,p_query)
+$$;
+revoke all on function public.search_mention_candidates_v3(text,uuid,text) from public,anon;
+grant execute on function public.search_mention_candidates_v3(text,uuid,text) to authenticated;
+-- Accept stable custom template IDs while retaining previous normalization.
+do $ddl$
+declare d text:=pg_get_functiondef('private.normalize_knowledge_blocks_v3(jsonb,text)'::regprocedure);
+ old_expr text:=$expr$case when v_item->>'sop_brand'='investment' then 'investment' else 'boutique' end$expr$;
+ new_expr text:=$expr$case when coalesce(v_item->>'sop_brand','') ~ '^(boutique|investment|custom_[a-f0-9]{32})$' then v_item->>'sop_brand' else 'boutique' end$expr$;
+begin
+ if strpos(d,new_expr)>0 then return; end if;
+ if strpos(d,old_expr)=0 then raise exception 'Unexpected Knowledge block normalizer'; end if;
+ execute replace(d,old_expr,new_expr);
+end $ddl$;
+notify pgrst,'reload schema';
