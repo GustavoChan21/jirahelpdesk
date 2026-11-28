@@ -17067,3 +17067,80 @@ seg:=replace(seg,'where s.workspace_id=p_workspace','where s.workspace_id=p_work
 seg:=replace(seg,'count(v.id) filter(where private.ticket_has_open_blockers(v.id))','count(v.id) filter(where s.status<>''completed'' and private.ticket_has_open_blockers(v.id))');
 execute substring(f from 1 for a-1)||seg||substring(f from b);
 end $$;
+
+-- Jira TROBBU 17.30.14: persist SOP cover metadata and video preview.
+-- Idempotent; no data rewrite, new tables, or RLS changes.
+begin;
+create or replace function private.normalize_knowledge_blocks_v3(p_blocks jsonb,p_content text)
+returns jsonb language plpgsql volatile security invoker set search_path=public,private,pg_temp as $$
+declare
+  v_blocks jsonb:=case when jsonb_typeof(p_blocks)='array' then p_blocks else '[]'::jsonb end;
+  v_out jsonb:='[]'::jsonb;
+  v_item jsonb;
+  v_type text;
+  v_id text;
+  v_html text;
+  v_line text;
+begin
+  if jsonb_array_length(v_blocks)=0 then
+    if btrim(coalesce(p_content,''))='' then
+      return jsonb_build_array(jsonb_build_object('id',gen_random_uuid()::text,'type','richtext','html','<p></p>','line_height','1.5'));
+    end if;
+    return jsonb_build_array(jsonb_build_object('id',gen_random_uuid()::text,'type','richtext','html','<p>'||private.knowledge_escape_html(p_content)||'</p>','line_height','1.5'));
+  end if;
+
+  for v_item in select value from jsonb_array_elements(v_blocks)
+  loop
+    v_type:=lower(coalesce(v_item->>'type','richtext'));
+    v_id:=coalesce(nullif(v_item->>'id',''),gen_random_uuid()::text);
+    if v_type in ('paragraph','text') then
+      v_html:=coalesce(nullif(v_item->>'html',''),'<p>'||private.knowledge_escape_html(v_item->>'text')||'</p>');
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html',v_html,'line_height',coalesce(nullif(v_item->>'line_height',''),'1.5')));
+    elsif v_type='richtext' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html',coalesce(v_item->>'html','<p></p>'),'line_height',coalesce(nullif(v_item->>'line_height',''),'1.5')));
+    elsif v_type='heading' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','heading2','text',coalesce(v_item->>'text','')));
+    elsif v_type in ('heading1','heading2','heading3','heading4','heading5') then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type',v_type,'text',coalesce(v_item->>'text','')));
+    elsif v_type='list' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','list','text',coalesce(v_item->>'text',''),'list_style',case when v_item->>'list_style'='ordered' then 'ordered' else 'unordered' end));
+    elsif v_type='quote' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','quote','text',coalesce(v_item->>'text',''),'author',coalesce(v_item->>'author','')));
+    elsif v_type='callout' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','callout','text',coalesce(v_item->>'text',''),'title',coalesce(v_item->>'title',''),'tone',case when v_item->>'tone' in ('info','success','warning','danger') then v_item->>'tone' else 'info' end));
+    elsif v_type='code' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','code','text',coalesce(v_item->>'text',''),'language',coalesce(nullif(v_item->>'language',''),'text')));
+    elsif v_type='image' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','image','media_id',v_item->'media_id','alt',coalesce(v_item->>'alt',''),'caption',coalesce(v_item->>'caption',''),'align',case when v_item->>'align' in ('left','center','right','wide') then v_item->>'align' else 'center' end));
+    elsif v_type='video' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','video','url',coalesce(v_item->>'url',''),'caption',coalesce(v_item->>'caption',''),'preview_url',left(coalesce(v_item->>'preview_url',''),2048)));
+    elsif v_type='cover' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object(
+        'id',v_id,'type','cover',
+        'sop_brand',case when v_item->>'sop_brand'='investment' then 'investment' else 'boutique' end,
+        'area',left(coalesce(v_item->>'area',''),180),
+        'property',left(coalesce(v_item->>'property',''),180),
+        'sop_version',left(coalesce(v_item->>'sop_version',''),40),
+        'creation_date',left(coalesce(v_item->>'creation_date',''),10),
+        'prepared_by',left(coalesce(v_item->>'prepared_by',''),180),
+        'template',case when v_item->>'template' in ('forest','ivory','midnight') then v_item->>'template' else 'forest' end,
+        'eyebrow',left(coalesce(nullif(v_item->>'eyebrow',''),'TROBBU · KNOWLEDGE'),80),
+        'title',left(coalesce(v_item->>'title',''),180),
+        'subtitle',left(coalesce(v_item->>'subtitle',''),360),
+        'meta',left(coalesce(nullif(v_item->>'meta',''),'Documento interno'),140),
+        'show_logo',case when lower(coalesce(v_item->>'show_logo','true'))='false' then false else true end,
+        'page_break',case when lower(coalesce(v_item->>'page_break','true'))='false' then false else true end
+      ));
+    elsif v_type in ('divider','pagebreak') then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type',v_type));
+    else
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html','<p>'||private.knowledge_escape_html(coalesce(v_item->>'text',v_item::text))||'</p>','line_height','1.5'));
+    end if;
+  end loop;
+  return v_out;
+end $$;
+
+revoke all on function private.normalize_knowledge_blocks_v3(jsonb,text) from public,anon;
+grant execute on function private.normalize_knowledge_blocks_v3(jsonb,text) to authenticated;
+notify pgrst,'reload schema';
+commit;
