@@ -10095,7 +10095,7 @@ with defaults as (
   select '{"forest":{"background":"#0C2B2A","background_alt":"#4D5A51","text":"#F8F2E8","accent":"#D1AA87","border":"#354A40","title_font":"Inter","body_font":"Inter"},"ivory":{"background":"#FFFDF9","background_alt":"#F1E4CD","text":"#26362F","accent":"#8A6345","border":"#E7D9C4","title_font":"Georgia","body_font":"Inter"},"midnight":{"background":"#07172E","background_alt":"#02488D","text":"#F7FAFF","accent":"#D1AA87","border":"#0B315A","title_font":"Inter","body_font":"Inter"}}'::jsonb as v
 )
 update public.workspace_settings ws
-set knowledge_cover_templates=jsonb_build_object(
+set knowledge_cover_templates=coalesce(ws.knowledge_cover_templates,'{}'::jsonb)||jsonb_build_object(
   'forest',(select v->'forest' from defaults)||coalesce(ws.knowledge_cover_templates->'forest','{}'::jsonb),
   'ivory',(select v->'ivory' from defaults)||coalesce(ws.knowledge_cover_templates->'ivory','{}'::jsonb),
   'midnight',(select v->'midnight' from defaults)||coalesce(ws.knowledge_cover_templates->'midnight','{}'::jsonb)
