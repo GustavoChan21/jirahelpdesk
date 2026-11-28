@@ -17269,3 +17269,26 @@ end $$;
 revoke all on function private.is_allowed_jira_evidence_name(text) from public,anon;
 grant execute on function private.is_allowed_jira_evidence_name(text) to authenticated;
 notify pgrst,'reload schema';
+-- Search only within an accessible entity's workspace; no broad membership RLS change.
+create or replace function private.search_mention_candidates_impl(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text)
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare v_actor uuid:=auth.uid(); v_workspace uuid; v_allowed boolean:=false; v_query text:=left(btrim(coalesce(p_query,'')),100);
+begin
+ if v_actor is null then raise exception 'Authentication required' using errcode='42501'; end if;
+ if length(v_query)<2 then return; end if;
+ if p_entity_type='ticket' then
+   select t.workspace_id,((private.has_workspace_permission(t.workspace_id,'view_tickets') and private.has_product_access(t.workspace_id,t.product_id)) or private.is_ticket_mentioned(t.id)) into v_workspace,v_allowed from public.tickets t where t.id=p_entity_id;
+ elsif p_entity_type='helpdesk' then
+   select h.workspace_id,(private.has_workspace_permission(h.workspace_id,'manage_helpdesk') or h.requester_user_id=v_actor or h.assigned_to=v_actor or private.is_helpdesk_mentioned(h.id)) into v_workspace,v_allowed from public.helpdesk_tickets h where h.id=p_entity_id;
+ end if;
+ if v_workspace is null or not coalesce(v_allowed,false) or not private.is_workspace_member(v_workspace) then raise exception 'No autorizado para consultar menciones' using errcode='42501'; end if;
+ return query select wm.user_id,coalesce(nullif(btrim(p.full_name),''),'Usuario')::text from public.workspace_members wm join public.profiles p on p.id=wm.user_id where wm.workspace_id=v_workspace and wm.active and wm.user_id<>v_actor and strpos(lower(coalesce(p.full_name,'')),lower(v_query))>0 order by p.full_name,wm.user_id limit 30;
+end $$;
+revoke all on function private.search_mention_candidates_impl(text,uuid,text) from public,anon;
+grant execute on function private.search_mention_candidates_impl(text,uuid,text) to authenticated;
+create or replace function public.search_mention_candidates(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text) language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$ select * from private.search_mention_candidates_impl(p_entity_type,p_entity_id,p_query) $$;
+revoke all on function public.search_mention_candidates(text,uuid,text) from public,anon;
+grant execute on function public.search_mention_candidates(text,uuid,text) to authenticated;
+notify pgrst,'reload schema';
