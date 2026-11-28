@@ -17144,3 +17144,109 @@ revoke all on function private.normalize_knowledge_blocks_v3(jsonb,text) from pu
 grant execute on function private.normalize_knowledge_blocks_v3(jsonb,text) to authenticated;
 notify pgrst,'reload schema';
 commit;
+
+-- v17.30.15: additive, idempotent; run before deploying frontend.
+begin;
+alter table public.workspace_settings add column if not exists knowledge_cover_templates jsonb not null default '{}'::jsonb;
+alter table public.workspace_settings add column if not exists attachment_extensions jsonb not null default '["jpg","jpeg","png","webp","gif","pdf","csv","xls","xlsx","xlsm","xlsb","xlt","xltx","xltm","doc","docx","docm","dot","dotx","dotm","rtf","ppt","pptx","pptm","pps","ppsx","ppsm","pot","potx","potm","odt","ods","odp","txt","json","md","js","css","ts","tsx","jsx","sql","xml","log","yaml","yml","py"]'::jsonb;
+create or replace function private.is_allowed_jira_evidence_name(p_name text)
+returns boolean language plpgsql stable security invoker set search_path=public,private,pg_temp as $$
+declare v_workspace uuid; v_scope text; v_ext text; v_allowed jsonb;
+begin
+ v_scope:=lower(split_part(coalesce(p_name,''),'/',2));
+ v_ext:=substring(lower(coalesce(p_name,'')) from '\.([a-z0-9]{1,16})$');
+ if v_ext is null or v_ext in ('html','htm','svg','svgz','exe','msi','dll','bat','cmd','com','scr','ps1','vbs','hta','apk','jar','sh') then return false; end if;
+ if v_scope='knowledge' then return v_ext in ('jpg','jpeg','png','webp','gif'); end if;
+ if v_scope not in ('tickets','sprints','helpdesk') then return false; end if;
+ v_workspace:=split_part(p_name,'/',1)::uuid;
+ select attachment_extensions into v_allowed from public.workspace_settings where workspace_id=v_workspace;
+ if not found then return false; end if;
+ return jsonb_typeof(v_allowed)='array' and v_allowed ? v_ext;
+exception when invalid_text_representation then return false;
+end $$;
+revoke all on function private.is_allowed_jira_evidence_name(text) from public,anon;
+grant execute on function private.is_allowed_jira_evidence_name(text) to authenticated;
+-- Maintain the existing private bucket and its MIME policy; code uploads use text/plain.
+update storage.buckets b set allowed_mime_types=(select array_agg(distinct m) from unnest(b.allowed_mime_types || array['text/plain','application/octet-stream']::text[]) m) where b.id='jira-evidence' and b.allowed_mime_types is not null;
+drop policy if exists jira_evidence_insert on storage.objects;
+create policy jira_evidence_insert on storage.objects for insert to authenticated
+with check(bucket_id='jira-evidence' and private.can_upload_evidence_object(name) and private.is_allowed_jira_evidence_name(name));
+notify pgrst,'reload schema';
+commit;
+
+-- Jira TROBBU 17.30.13: persist SOP cover metadata and video preview.
+-- Idempotent; no data rewrite, new tables, or RLS changes.
+begin;
+create or replace function private.normalize_knowledge_blocks_v3(p_blocks jsonb,p_content text)
+returns jsonb language plpgsql volatile security invoker set search_path=public,private,pg_temp as $$
+declare
+  v_blocks jsonb:=case when jsonb_typeof(p_blocks)='array' then p_blocks else '[]'::jsonb end;
+  v_out jsonb:='[]'::jsonb;
+  v_item jsonb;
+  v_type text;
+  v_id text;
+  v_html text;
+  v_line text;
+begin
+  if jsonb_array_length(v_blocks)=0 then
+    if btrim(coalesce(p_content,''))='' then
+      return jsonb_build_array(jsonb_build_object('id',gen_random_uuid()::text,'type','richtext','html','<p></p>','line_height','1.5'));
+    end if;
+    return jsonb_build_array(jsonb_build_object('id',gen_random_uuid()::text,'type','richtext','html','<p>'||private.knowledge_escape_html(p_content)||'</p>','line_height','1.5'));
+  end if;
+
+  for v_item in select value from jsonb_array_elements(v_blocks)
+  loop
+    v_type:=lower(coalesce(v_item->>'type','richtext'));
+    v_id:=coalesce(nullif(v_item->>'id',''),gen_random_uuid()::text);
+    if v_type in ('paragraph','text') then
+      v_html:=coalesce(nullif(v_item->>'html',''),'<p>'||private.knowledge_escape_html(v_item->>'text')||'</p>');
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html',v_html,'line_height',coalesce(nullif(v_item->>'line_height',''),'1.5')));
+    elsif v_type='richtext' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html',coalesce(v_item->>'html','<p></p>'),'line_height',coalesce(nullif(v_item->>'line_height',''),'1.5')));
+    elsif v_type='heading' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','heading2','text',coalesce(v_item->>'text','')));
+    elsif v_type in ('heading1','heading2','heading3','heading4','heading5') then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type',v_type,'text',coalesce(v_item->>'text','')));
+    elsif v_type='list' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','list','text',coalesce(v_item->>'text',''),'list_style',case when v_item->>'list_style'='ordered' then 'ordered' else 'unordered' end));
+    elsif v_type='quote' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','quote','text',coalesce(v_item->>'text',''),'author',coalesce(v_item->>'author','')));
+    elsif v_type='callout' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','callout','text',coalesce(v_item->>'text',''),'title',coalesce(v_item->>'title',''),'tone',case when v_item->>'tone' in ('info','success','warning','danger') then v_item->>'tone' else 'info' end));
+    elsif v_type='code' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','code','text',coalesce(v_item->>'text',''),'language',coalesce(nullif(v_item->>'language',''),'text')));
+    elsif v_type='image' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','image','media_id',v_item->'media_id','alt',coalesce(v_item->>'alt',''),'caption',coalesce(v_item->>'caption',''),'align',case when v_item->>'align' in ('left','center','right','wide') then v_item->>'align' else 'center' end));
+    elsif v_type='video' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','video','url',coalesce(v_item->>'url',''),'caption',coalesce(v_item->>'caption',''),'preview_url',left(coalesce(v_item->>'preview_url',''),2048)));
+    elsif v_type='cover' then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object(
+        'id',v_id,'type','cover',
+        'sop_brand',case when v_item->>'sop_brand'='investment' then 'investment' else 'boutique' end,
+        'area',left(coalesce(v_item->>'area',''),180),
+        'property',left(coalesce(v_item->>'property',''),180),
+        'sop_version',left(coalesce(v_item->>'sop_version',''),40),
+        'creation_date',left(coalesce(v_item->>'creation_date',''),10),
+        'prepared_by',left(coalesce(v_item->>'prepared_by',''),180),
+        'template',case when v_item->>'template' in ('forest','ivory','midnight') then v_item->>'template' else 'forest' end,
+        'eyebrow',left(coalesce(nullif(v_item->>'eyebrow',''),'TROBBU · KNOWLEDGE'),80),
+        'title',left(coalesce(v_item->>'title',''),180),
+        'subtitle',left(coalesce(v_item->>'subtitle',''),360),
+        'meta',left(coalesce(nullif(v_item->>'meta',''),'Documento interno'),140),
+        'show_logo',case when lower(coalesce(v_item->>'show_logo','true'))='false' then false else true end,
+        'page_break',case when lower(coalesce(v_item->>'page_break','true'))='false' then false else true end
+      ));
+    elsif v_type in ('divider','pagebreak') then
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type',v_type));
+    else
+      v_out:=v_out||jsonb_build_array(jsonb_build_object('id',v_id,'type','richtext','html','<p>'||private.knowledge_escape_html(coalesce(v_item->>'text',v_item::text))||'</p>','line_height','1.5'));
+    end if;
+  end loop;
+  return v_out;
+end $$;
+
+revoke all on function private.normalize_knowledge_blocks_v3(jsonb,text) from public,anon;
+grant execute on function private.normalize_knowledge_blocks_v3(jsonb,text) to authenticated;
+notify pgrst,'reload schema';
+commit;
