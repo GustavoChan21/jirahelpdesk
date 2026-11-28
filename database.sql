@@ -17362,3 +17362,25 @@ begin
  execute replace(d,old_expr,new_expr);
 end $ddl$;
 notify pgrst,'reload schema';
+
+-- v17.30.22: Opt-in for using the existing personal description as routing context.
+-- Existing administrative notes, assignment permissions, and limits remain unchanged.
+alter table public.profiles add column if not exists use_position_description_for_routing boolean not null default false;
+
+create or replace function private.helpdesk_member_context(p_workspace uuid,p_user uuid)
+returns text language sql stable security definer set search_path=public,pg_temp as $$
+  select concat_ws(' ',wm.helpdesk_routing_description,
+    case when wm.active and wm.helpdesk_auto_assign_enabled
+      and coalesce(wr.code,'') <> 'helpdesk_requester'
+      and coalesce(wr.base_role::text,wm.role::text) <> 'consulta'
+      and p.use_position_description_for_routing
+      then nullif(btrim(p.position_description),'') end,
+    coalesce(jt.name,p.job_title),jt.description,wr.name,wr.description,wm.role::text)
+  from public.workspace_members wm
+  left join public.profiles p on p.id=wm.user_id
+  left join public.staff_job_titles jt on jt.id=wm.job_title_id and jt.workspace_id=wm.workspace_id
+  left join public.workspace_roles wr on wr.id=wm.role_id and wr.workspace_id=wm.workspace_id
+  where wm.workspace_id=p_workspace and wm.user_id=p_user
+$$;
+revoke all on function private.helpdesk_member_context(uuid,uuid) from public,anon,authenticated;
+notify pgrst,'reload schema';
