@@ -17443,3 +17443,25 @@ end $$;
 revoke all on function public.get_helpdesk_quarter_metrics(uuid,integer,integer) from public,anon;
 grant execute on function public.get_helpdesk_quarter_metrics(uuid,integer,integer) to authenticated;
 notify pgrst,'reload schema';
+
+-- v17.30.26 avatar mentions and department icons
+alter table public.helpdesk_departments add column if not exists icon text not null default 'lucide:building-2';
+create or replace function private.search_mention_candidates_v4_impl(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text,avatar_url text)
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if auth.uid() is null then raise exception 'Authentication required' using errcode='42501'; end if;
+ return query select c.user_id,c.full_name,c.email,c.job_title,c.position_description,p.avatar_url
+ from private.search_mention_candidates_v3_impl(p_entity_type,p_entity_id,p_query) c
+ join public.profiles p on p.id=c.user_id;
+end $$;
+revoke all on function private.search_mention_candidates_v4_impl(text,uuid,text) from public,anon;
+grant execute on function private.search_mention_candidates_v4_impl(text,uuid,text) to authenticated;
+create or replace function public.search_mention_candidates_v4(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text,avatar_url text)
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+select * from private.search_mention_candidates_v4_impl(p_entity_type,p_entity_id,p_query)
+$$;
+revoke all on function public.search_mention_candidates_v4(text,uuid,text) from public,anon;
+grant execute on function public.search_mention_candidates_v4(text,uuid,text) to authenticated;
+notify pgrst,'reload schema';
