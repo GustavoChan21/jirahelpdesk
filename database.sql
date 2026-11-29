@@ -17401,3 +17401,45 @@ returns text language sql stable security definer set search_path=public,pg_temp
 $$;
 revoke all on function private.helpdesk_member_context(uuid,uuid) from public,anon,authenticated;
 notify pgrst,'reload schema';
+alter table public.workspace_settings add column if not exists kanban_hidden_statuses text[] not null default '{}'::text[];
+create or replace function private.guard_kanban_hidden_statuses() returns trigger
+language plpgsql security definer set search_path=public,pg_temp as $$
+begin
+ if new.kanban_hidden_statuses is distinct from old.kanban_hidden_statuses then
+  if coalesce(auth.role(),'')<>'service_role' and not private.is_workspace_superadmin(old.workspace_id,auth.uid()) then raise exception 'Solo Superadmin puede configurar las columnas Kanban' using errcode='42501'; end if;
+  if exists(select 1 from unnest(new.kanban_hidden_statuses) s where s is null or s not in ('backlog','todo','in_progress','dev_done','qa_review','qa_rejected','qa_passed','closed')) or cardinality(new.kanban_hidden_statuses)>7 or cardinality(new.kanban_hidden_statuses)<>(select count(distinct s) from unnest(new.kanban_hidden_statuses) s) then raise exception 'Conserva al menos una columna visible y utiliza estados válidos'; end if;
+ end if;
+ return new;
+end $$;
+revoke all on function private.guard_kanban_hidden_statuses() from public,anon,authenticated;
+drop trigger if exists trg_guard_kanban_hidden_statuses on public.workspace_settings;
+create trigger trg_guard_kanban_hidden_statuses before update of kanban_hidden_statuses on public.workspace_settings for each row execute function private.guard_kanban_hidden_statuses();
+create index if not exists idx_helpdesk_activity_quarter_status on public.helpdesk_activity(helpdesk_ticket_id,created_at,id) where action='status_changed';
+create index if not exists idx_helpdesk_tickets_workspace_created_quarter on public.helpdesk_tickets(workspace_id,created_at);
+create or replace function public.get_helpdesk_quarter_metrics(p_workspace uuid,p_year integer,p_quarter integer)
+returns jsonb language plpgsql stable security invoker set search_path=public,pg_temp as $$
+declare v_zone text; v_start timestamptz; v_end timestamptz; v_cut timestamptz; v_result jsonb;
+begin
+ if auth.uid() is null or not private.is_workspace_superadmin(p_workspace,auth.uid()) then raise exception 'Solo Superadmin puede consultar estadísticas trimestrales' using errcode='42501'; end if;
+ if p_year not between 2000 and 2100 or p_quarter not between 1 and 4 then raise exception 'Periodo inválido'; end if;
+ select timezone into v_zone from public.workspace_settings where workspace_id=p_workspace;
+ if not exists(select 1 from pg_timezone_names where name=v_zone) then v_zone:='America/Merida'; end if;
+ v_start:=make_date(p_year,1+(p_quarter-1)*3,1)::timestamp at time zone v_zone;
+ v_end:=(make_date(p_year,1+(p_quarter-1)*3,1)+interval '3 months') at time zone v_zone;
+ v_cut:=least(v_end,now());
+ with base as (
+ select h.*, h.category in ('module','feature','new_requirement') as proposal,
+ coalesce(prev.to_value, nxt.from_value, case when h.closed_at is not null and h.closed_at>=v_cut then 'created' else h.status end) as status_cut,
+ (exists(select 1 from public.helpdesk_activity a where a.helpdesk_ticket_id=h.id and a.action='status_changed' and a.to_value in ('closed','resolved') and a.created_at>=v_start and a.created_at<v_cut)
+ or (coalesce(h.closed_at,h.decision_at)>=v_start and coalesce(h.closed_at,h.decision_at)<v_cut and not exists(select 1 from public.helpdesk_activity a where a.helpdesk_ticket_id=h.id and a.action='status_changed' and a.to_value in ('closed','resolved')))) as closed_period
+ from public.helpdesk_tickets h
+ left join lateral (select a.to_value from public.helpdesk_activity a where a.helpdesk_ticket_id=h.id and a.action='status_changed' and a.created_at<v_cut order by a.created_at desc,a.id desc limit 1) prev on true
+ left join lateral (select a.from_value from public.helpdesk_activity a where a.helpdesk_ticket_id=h.id and a.action='status_changed' and a.created_at>=v_cut order by a.created_at,a.id limit 1) nxt on true
+ where h.workspace_id=p_workspace and h.created_at<v_cut and v_cut>v_start
+ ), states as (select *, case when proposal then (decision_at is null or decision_at>=v_cut) and not (decision_at is null and status_cut in ('closed','resolved')) else status_cut not in ('closed','resolved') end as pending_cut from base)
+ select jsonb_build_object('created',count(*) filter(where created_at>=v_start),'open',count(*) filter(where not proposal and pending_cut),'pending_requirements',count(*) filter(where proposal and pending_cut),'overdue',count(*) filter(where not proposal and pending_cut and due_at<v_cut),'closed',count(*) filter(where closed_period),'closed_from_previous',count(*) filter(where closed_period and created_at<v_start),'closed_from_period',count(*) filter(where closed_period and created_at>=v_start),'pending_from_previous',count(*) filter(where pending_cut and created_at<v_start),'pending_from_period',count(*) filter(where pending_cut and created_at>=v_start),'start',v_start,'end',v_end,'cutoff',v_cut,'timezone',v_zone) into v_result from states;
+ return v_result;
+end $$;
+revoke all on function public.get_helpdesk_quarter_metrics(uuid,integer,integer) from public,anon;
+grant execute on function public.get_helpdesk_quarter_metrics(uuid,integer,integer) to authenticated;
+notify pgrst,'reload schema';
