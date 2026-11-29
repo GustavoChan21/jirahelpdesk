@@ -82,7 +82,8 @@ Deno.serve(async(req:Request)=>{
       const d=dailyCount(m.user_id),a=activeCount(m.user_id);
       const available=(dailyLimit===0||d<dailyLimit)&&(activeLimit===0||a<activeLimit);
       const personalRouting=eligible&&profile.use_position_description_for_routing===true?String(profile.position_description||"").trim():"";
-      const context=[m.helpdesk_routing_description,personalRouting,profile.job_title,role.name,role.description,base].filter(Boolean).join(" ");
+      const effectiveRouting=personalRouting.length>=12?personalRouting:String(m.helpdesk_routing_description||"").trim();
+      const context=[effectiveRouting,profile.job_title,role.name,role.description,base].filter(Boolean).join(" ");
       return {user_id:m.user_id,name:profile.full_name||profile.email||"User",context,eligible,absent_today:absentToday,available,daily_count:d,active_count:a,daily_limit:dailyLimit,active_limit:activeLimit,overflow_mode:(m.helpdesk_overflow_mode&&m.helpdesk_overflow_mode!=="inherit")?m.helpdesk_overflow_mode:(settings?.helpdesk_default_overflow_mode||"fallback"),overflow_user_id:m.helpdesk_overflow_user_id||settings?.helpdesk_default_overflow_user_id||null,score:localScore(ticketContext,context)};
     }).filter((x:any)=>x.eligible);
 

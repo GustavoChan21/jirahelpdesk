@@ -17384,3 +17384,20 @@ returns text language sql stable security definer set search_path=public,pg_temp
 $$;
 revoke all on function private.helpdesk_member_context(uuid,uuid) from public,anon,authenticated;
 notify pgrst,'reload schema';
+-- v17.30.24: personal description takes precedence; keep Staff note as fallback.
+create or replace function private.helpdesk_member_context(p_workspace uuid,p_user uuid)
+returns text language sql stable security definer set search_path=public,pg_temp as $$
+  select concat_ws(' ',case when wm.active and wm.helpdesk_auto_assign_enabled
+      and coalesce(wr.code,'') <> 'helpdesk_requester'
+      and coalesce(wr.base_role::text,wm.role::text) <> 'consulta'
+      and p.use_position_description_for_routing and length(btrim(coalesce(p.position_description,'')))>=12
+      then btrim(p.position_description) else wm.helpdesk_routing_description end,
+    coalesce(jt.name,p.job_title),jt.description,wr.name,wr.description,wm.role::text)
+  from public.workspace_members wm
+  left join public.profiles p on p.id=wm.user_id
+  left join public.staff_job_titles jt on jt.id=wm.job_title_id and jt.workspace_id=wm.workspace_id
+  left join public.workspace_roles wr on wr.id=wm.role_id and wr.workspace_id=wm.workspace_id
+  where wm.workspace_id=p_workspace and wm.user_id=p_user
+$$;
+revoke all on function private.helpdesk_member_context(uuid,uuid) from public,anon,authenticated;
+notify pgrst,'reload schema';

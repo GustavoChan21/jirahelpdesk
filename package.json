@@ -1,8 +1,8 @@
 {
   "name": "jira-interno-trobbu-github-pages",
   "private": true,
-  "version": "17.30.23",
-  "description": "Jira Interno TROBBU v17.30.23 — filtros de bitácora y exportación Word SOP corporativa.",
+  "version": "17.30.24",
+  "description": "Jira Interno TROBBU v17.30.24 — filtros de bitácora y exportación Word SOP corporativa.",
   "scripts": {
     "serve": "python3 -m http.server 8080"
   },
