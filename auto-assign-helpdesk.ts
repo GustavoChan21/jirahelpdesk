@@ -71,6 +71,9 @@ Deno.serve(async(req:Request)=>{
     const ticketContext=[ticket.subject,ticket.description,requestType?.name,department?.name,product?.name,ticket.category,ticket.priority].filter(Boolean).join(" ");
     const defaultDaily=Number(settings?.helpdesk_default_daily_limit??4),defaultActive=Number(settings?.helpdesk_default_active_limit??4);
 
+    const [{data:positionCatalog,error:positionError},{data:destinationCatalog,error:destinationError}]=await Promise.all([admin.from("staff_job_titles").select("id,name").eq("workspace_id",ticket.workspace_id),admin.from("staff_destinations").select("id,name").eq("workspace_id",ticket.workspace_id)]);
+    if(positionError||destinationError)throw positionError||destinationError;
+    const positionMap=new Map((positionCatalog||[]).map((x:any)=>[x.id,x.name])),destinationMap=new Map((destinationCatalog||[]).map((x:any)=>[x.id,x.name]));
     const candidates=(members||[]).map((m:any)=>{
       const role=roleMap.get(m.role_id)||{} as any;
       const profile=profileMap.get(m.user_id)||{} as any;
@@ -83,7 +86,7 @@ Deno.serve(async(req:Request)=>{
       const available=(dailyLimit===0||d<dailyLimit)&&(activeLimit===0||a<activeLimit);
       const personalRouting=eligible&&profile.use_position_description_for_routing===true?String(profile.position_description||"").trim():"";
       const effectiveRouting=personalRouting.length>=12?personalRouting:String(m.helpdesk_routing_description||"").trim();
-      const context=[effectiveRouting,profile.job_title,role.name,role.description,base].filter(Boolean).join(" ");
+      const context=[effectiveRouting,positionMap.get(m.job_title_id)||profile.job_title,destinationMap.get(m.destination_id),role.name,role.description,base].filter(Boolean).join(" ");
       return {user_id:m.user_id,name:profile.full_name||profile.email||"User",context,eligible,absent_today:absentToday,available,daily_count:d,active_count:a,daily_limit:dailyLimit,active_limit:activeLimit,overflow_mode:(m.helpdesk_overflow_mode&&m.helpdesk_overflow_mode!=="inherit")?m.helpdesk_overflow_mode:(settings?.helpdesk_default_overflow_mode||"fallback"),overflow_user_id:m.helpdesk_overflow_user_id||settings?.helpdesk_default_overflow_user_id||null,score:localScore(ticketContext,context)};
     }).filter((x:any)=>x.eligible);
 

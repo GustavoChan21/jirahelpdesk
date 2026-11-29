@@ -17465,3 +17465,272 @@ $$;
 revoke all on function public.search_mention_candidates_v4(text,uuid,text) from public,anon;
 grant execute on function public.search_mention_candidates_v4(text,uuid,text) to authenticated;
 notify pgrst,'reload schema';
+
+
+-- v17.30.27
+-- jira_v17_30_27_staff_destinations
+create table if not exists public.staff_destinations(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ name text not null check(length(btrim(name)) between 1 and 100),active boolean not null default true,created_at timestamptz not null default now(),
+ unique(workspace_id,id)
+);
+create unique index if not exists staff_destinations_name_uq on public.staff_destinations(workspace_id,lower(btrim(name)));
+alter table public.staff_destinations enable row level security;
+revoke all on public.staff_destinations from anon,public;
+grant select,insert,update,delete on public.staff_destinations to authenticated;
+drop policy if exists staff_destinations_read on public.staff_destinations;
+create policy staff_destinations_read on public.staff_destinations for select to authenticated using(private.is_workspace_member(workspace_id));
+drop policy if exists staff_destinations_write on public.staff_destinations;
+create policy staff_destinations_write on public.staff_destinations for all to authenticated using(private.has_workspace_permission(workspace_id,'manage_staff')) with check(private.has_workspace_permission(workspace_id,'manage_staff'));
+alter table public.workspace_members add column if not exists destination_id uuid;
+do $$ begin
+ if not exists(select 1 from pg_constraint where conname='workspace_members_destination_fk' and conrelid='public.workspace_members'::regclass) then
+ alter table public.workspace_members add constraint workspace_members_destination_fk foreign key(workspace_id,destination_id) references public.staff_destinations(workspace_id,id) on delete restrict;
+ end if;
+end $$;
+create index if not exists workspace_members_destination_idx on public.workspace_members(workspace_id,destination_id);
+insert into public.staff_destinations(workspace_id,name) select w.id,n.name from public.workspaces w cross join (values('Tulum'),('SMA'),('Mérida')) n(name) on conflict do nothing;
+-- Keep historical position IDs as inactive aliases if consolidation requires a different existing base.
+do $$ declare j record; v_base uuid; v_destination uuid; begin
+ for j in select id,workspace_id,name,regexp_replace(name,' (SMA|Tulum)$','','i') as base_name,substring(name from '(SMA|Tulum)$') as destination_name from public.staff_job_titles where active and name ~* ' (SMA|Tulum)$' order by name,id loop
+ select id into v_base from public.staff_job_titles where workspace_id=j.workspace_id and lower(name)=lower(j.base_name) order by active desc,id limit 1;
+ select id into v_destination from public.staff_destinations where workspace_id=j.workspace_id and lower(name)=lower(j.destination_name);
+ if v_base is null then
+  update public.staff_job_titles set name=j.base_name where id=j.id;
+  v_base:=j.id;
+ end if;
+ update public.workspace_members set job_title_id=v_base,destination_id=coalesce(destination_id,v_destination) where workspace_id=j.workspace_id and job_title_id=j.id;
+ if v_base<>j.id then update public.staff_job_titles set active=false where id=j.id; end if;
+ end loop;
+end $$;
+create or replace function private.search_mention_candidates_v5_impl(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text,avatar_url text)
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare v_actor uuid:=auth.uid(); v_workspace uuid; v_allowed boolean:=false; v_query text:=lower(left(btrim(coalesce(p_query,'')),100));
+begin
+ if v_actor is null then raise exception 'Authentication required' using errcode='42501'; end if;
+ if length(v_query)<2 then return; end if;
+ if p_entity_type='ticket' then
+ select t.workspace_id,((private.has_workspace_permission(t.workspace_id,'view_tickets') and private.has_product_access(t.workspace_id,t.product_id)) or private.is_ticket_mentioned(t.id)) into v_workspace,v_allowed from public.tickets t where t.id=p_entity_id;
+ elsif p_entity_type='helpdesk' then
+ select h.workspace_id,(private.has_workspace_permission(h.workspace_id,'manage_helpdesk') or h.requester_user_id=v_actor or h.assigned_to=v_actor or private.is_helpdesk_mentioned(h.id)) into v_workspace,v_allowed from public.helpdesk_tickets h where h.id=p_entity_id;
+ end if;
+ if v_workspace is null or not coalesce(v_allowed,false) or not private.is_workspace_member(v_workspace) then raise exception 'No autorizado para consultar menciones' using errcode='42501'; end if;
+ return query select wm.user_id,coalesce(nullif(btrim(p.full_name),''),'Usuario'),coalesce(p.email,''),
+ concat_ws(' · ',coalesce(nullif(btrim(jt.name),''),nullif(btrim(p.job_title),'')),nullif(d.name,'')),coalesce(p.position_description,''),p.avatar_url
+ from public.workspace_members wm join public.profiles p on p.id=wm.user_id
+ left join public.staff_job_titles jt on jt.id=wm.job_title_id and jt.workspace_id=wm.workspace_id
+ left join public.staff_destinations d on d.id=wm.destination_id and d.workspace_id=wm.workspace_id
+ where wm.workspace_id=v_workspace and wm.active and wm.user_id<>v_actor
+ and (strpos(lower(coalesce(p.full_name,'')),v_query)>0 or strpos(lower(coalesce(p.email,'')),v_query)>0 or strpos(lower(concat_ws(' ',coalesce(jt.name,p.job_title),d.name)),v_query)>0)
+ order by case when strpos(lower(coalesce(p.full_name,'')),v_query)=1 then 0 when strpos(lower(coalesce(p.full_name,'')),v_query)>0 then 1 else 2 end,p.full_name,wm.user_id limit 30;
+end $$;
+revoke all on function private.search_mention_candidates_v5_impl(text,uuid,text) from public,anon;
+grant execute on function private.search_mention_candidates_v5_impl(text,uuid,text) to authenticated;
+create or replace function public.search_mention_candidates_v5(p_entity_type text,p_entity_id uuid,p_query text)
+returns table(user_id uuid,full_name text,email text,job_title text,position_description text,avatar_url text)
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+select * from private.search_mention_candidates_v5_impl(p_entity_type,p_entity_id,p_query) $$;
+revoke all on function public.search_mention_candidates_v5(text,uuid,text) from public,anon;
+grant execute on function public.search_mention_candidates_v5(text,uuid,text) to authenticated;
+notify pgrst,'reload schema';
+
+-- jira_v17_30_27_knowledge_audience_and_ownership
+alter table public.knowledge_articles add column if not exists access_rules jsonb not null default '{"mode":"workspace","users":[],"positions":[],"roles":[]}'::jsonb;
+alter table public.knowledge_version_events add column if not exists actor_was_owner boolean;
+alter table public.knowledge_version_events add column if not exists actor_name text;
+update public.knowledge_version_events e set actor_was_owner=(e.actor_id=a.created_by),actor_name=coalesce(e.actor_name,(select p.full_name from public.profiles p where p.id=e.actor_id)) from public.knowledge_articles a where a.id=e.article_id and e.actor_was_owner is null;
+-- The portal previously advertised Knowledge in the UI, but the database default denied it.
+update public.workspace_roles set permissions=coalesce(permissions,'{}'::jsonb)||'{"view_knowledge":true}'::jsonb where code='helpdesk_requester' and not coalesce(permissions,'{}'::jsonb) ? 'view_knowledge';
+create or replace function private.knowledge_can_edit_v27(w uuid,o uuid,av uuid)
+returns boolean language sql stable security invoker set search_path=public,private,pg_temp as $$
+select private.has_workspace_permission(w,'edit_knowledge') or (o=auth.uid() and (private.has_workspace_permission(w,'edit_own_knowledge') or (av is null and private.has_workspace_permission(w,'create_knowledge'))))
+$$;
+create or replace function private.knowledge_can_publish_v27(w uuid,o uuid,av uuid)
+returns boolean language sql stable security invoker set search_path=public,private,pg_temp as $$
+select private.has_workspace_permission(w,'edit_knowledge') or (o=auth.uid() and private.has_workspace_permission(w,'publish_own_knowledge') and private.knowledge_can_edit_v27(w,o,av))
+$$;
+create or replace function private.knowledge_audience_v27(w uuid,r jsonb)
+returns boolean language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+select auth.uid() is not null and private.has_workspace_permission(w,'view_knowledge') and exists(
+ select 1 from public.workspace_members m where m.workspace_id=w and m.user_id=auth.uid() and m.active and (
+ r->>'mode'='workspace' or (r->>'mode'='restricted' and ((r->'users') ? m.user_id::text or (r->'positions') ? m.job_title_id::text or (r->'roles') ? m.role_id::text))
+ ))
+$$;
+create or replace function private.knowledge_article_access_v27(a_id uuid,w uuid,cap text)
+returns boolean language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+select auth.uid() is not null and exists(select 1 from public.knowledge_articles a where a.id=a_id and a.workspace_id=w and
+ case cap when 'edit' then private.knowledge_can_edit_v27(w,a.created_by,a.active_version_id)
+ when 'publish' then private.knowledge_can_publish_v27(w,a.created_by,a.active_version_id)
+ when 'read' then private.knowledge_can_edit_v27(w,a.created_by,a.active_version_id) or private.has_workspace_permission(w,'delete_knowledge') or (a.status='published' and private.knowledge_audience_v27(w,a.access_rules))
+ else false end)
+$$;
+create or replace function private.knowledge_media_read_v27(a_id uuid,w uuid,m_id uuid)
+returns boolean language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+select private.knowledge_article_access_v27(a_id,w,'edit') or private.has_workspace_permission(w,'delete_knowledge') or (private.knowledge_article_access_v27(a_id,w,'read') and exists(select 1 from public.knowledge_articles a join public.knowledge_article_versions v on v.id=a.active_version_id where a.id=a_id and a.workspace_id=w and v.status='published' and v.content_blocks @> jsonb_build_array(jsonb_build_object('type','image','media_id',m_id::text))))
+$$;
+revoke all on function private.knowledge_can_edit_v27(uuid,uuid,uuid),private.knowledge_can_publish_v27(uuid,uuid,uuid),private.knowledge_audience_v27(uuid,jsonb),private.knowledge_article_access_v27(uuid,uuid,text),private.knowledge_media_read_v27(uuid,uuid,uuid) from public,anon;
+grant execute on function private.knowledge_can_edit_v27(uuid,uuid,uuid),private.knowledge_can_publish_v27(uuid,uuid,uuid),private.knowledge_audience_v27(uuid,jsonb),private.knowledge_article_access_v27(uuid,uuid,text),private.knowledge_media_read_v27(uuid,uuid,uuid) to authenticated;
+create or replace function private.guard_knowledge_access_v27()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare k text; v jsonb; b boolean:=coalesce(current_setting('app.knowledge_publish',true),'')='on';
+begin
+ if tg_op='INSERT' then
+  if auth.uid() is not null then new.created_by:=auth.uid(); if new.status<>'draft' or new.active_version_id is not null then raise exception 'Crea primero un borrador'; end if; end if;
+ else
+  if new.created_by is distinct from old.created_by or new.workspace_id is distinct from old.workspace_id or new.id is distinct from old.id then raise exception 'No se puede cambiar la identidad del artículo'; end if;
+  if auth.uid() is not null and (new.active_version_id is distinct from old.active_version_id or new.status is distinct from old.status) and (not b or not private.knowledge_can_publish_v27(old.workspace_id,old.created_by,old.active_version_id)) then raise exception 'Publica mediante el flujo de versiones'; end if;
+  if auth.uid() is not null and old.active_version_id is not null and not b and row(new.title,new.slug,new.summary,new.content,new.content_blocks,new.tags,new.product_id,new.module_id) is distinct from row(old.title,old.slug,old.summary,old.content,old.content_blocks,old.tags,old.product_id,old.module_id) then raise exception 'Edita el borrador de una nueva versión'; end if;
+ end if;
+ if tg_op='INSERT' or new.access_rules is distinct from old.access_rules then
+  if auth.uid() is not null and not private.is_workspace_superadmin(new.workspace_id,auth.uid()) and (tg_op='UPDATE' or new.access_rules <> '{"mode":"workspace","users":[],"positions":[],"roles":[]}'::jsonb) then raise exception 'Solo Superadmin puede cambiar la audiencia'; end if;
+  if jsonb_typeof(new.access_rules) is distinct from 'object' or coalesce(new.access_rules->>'mode','') not in ('workspace','restricted') then raise exception 'Audiencia inválida'; end if;
+  foreach k in array array['users','positions','roles'] loop
+   v:=new.access_rules->k;
+   if jsonb_typeof(v) is distinct from 'array' then raise exception 'Lista de audiencia inválida'; end if;
+   if jsonb_array_length(v)>500 then raise exception 'Demasiados destinatarios'; end if;
+   if exists(select 1 from jsonb_array_elements_text(v) x where x !~ '^[0-9a-fA-F-]{36}$' or x is null) then raise exception 'Identificador inválido'; end if;
+  end loop;
+ end if;
+ return new;
+end $$;
+revoke all on function private.guard_knowledge_access_v27() from public,anon,authenticated;
+drop trigger if exists trg_guard_knowledge_access_v27 on public.knowledge_articles;
+create trigger trg_guard_knowledge_access_v27 before insert or update on public.knowledge_articles for each row execute function private.guard_knowledge_access_v27();
+create or replace function private.guard_knowledge_version_identity_v27()
+returns trigger language plpgsql set search_path=public,private,pg_temp as $$
+begin
+ if auth.uid() is not null then
+ if tg_op='INSERT' then new.created_by:=auth.uid(); if new.status<>'draft' then raise exception 'Crea primero un borrador'; end if;
+ else
+ if row(new.article_id,new.workspace_id,new.id,new.created_by,new.version_number) is distinct from row(old.article_id,old.workspace_id,old.id,old.created_by,old.version_number) then raise exception 'Identidad de versión inmutable'; end if;
+ if new.status is distinct from old.status and not private.knowledge_article_access_v27(old.article_id,old.workspace_id,'publish') then raise exception 'Sin permiso de publicación'; end if;
+ end if;
+ end if; return new;
+end $$;
+drop trigger if exists trg_guard_knowledge_version_identity_v27 on public.knowledge_article_versions;
+create trigger trg_guard_knowledge_version_identity_v27 before insert or update on public.knowledge_article_versions for each row execute function private.guard_knowledge_version_identity_v27();
+drop policy if exists knowledge_articles_select on public.knowledge_articles;
+create policy knowledge_articles_select on public.knowledge_articles for select to authenticated using(private.knowledge_can_edit_v27(workspace_id,created_by,active_version_id) or private.has_workspace_permission(workspace_id,'delete_knowledge') or (status='published' and private.knowledge_audience_v27(workspace_id,access_rules)));
+drop policy if exists knowledge_articles_update on public.knowledge_articles;
+create policy knowledge_articles_update on public.knowledge_articles for update to authenticated using(private.knowledge_can_edit_v27(workspace_id,created_by,active_version_id)) with check(private.knowledge_can_edit_v27(workspace_id,created_by,active_version_id) or (created_by=auth.uid() and private.has_workspace_permission(workspace_id,'publish_own_knowledge') and coalesce(current_setting('app.knowledge_publish',true),'')='on'));
+drop policy if exists knowledge_versions_select on public.knowledge_article_versions;
+create policy knowledge_versions_select on public.knowledge_article_versions for select to authenticated using(private.knowledge_article_access_v27(article_id,workspace_id,'edit') or private.has_workspace_permission(workspace_id,'delete_knowledge') or (status='published' and private.knowledge_article_access_v27(article_id,workspace_id,'read')));
+drop policy if exists knowledge_versions_insert on public.knowledge_article_versions;
+create policy knowledge_versions_insert on public.knowledge_article_versions for insert to authenticated with check(status='draft' and created_by=auth.uid() and private.knowledge_article_access_v27(article_id,workspace_id,'edit'));
+drop policy if exists knowledge_versions_update on public.knowledge_article_versions;
+create policy knowledge_versions_update on public.knowledge_article_versions for update to authenticated using(private.knowledge_article_access_v27(article_id,workspace_id,'edit')) with check(private.knowledge_article_access_v27(article_id,workspace_id,'edit'));
+drop policy if exists knowledge_versions_delete on public.knowledge_article_versions;
+create policy knowledge_versions_delete on public.knowledge_article_versions for delete to authenticated using(status='draft' and (private.knowledge_article_access_v27(article_id,workspace_id,'edit') or private.has_workspace_permission(workspace_id,'delete_knowledge')));
+drop policy if exists knowledge_version_events_select on public.knowledge_version_events;
+create policy knowledge_version_events_select on public.knowledge_version_events for select to authenticated using(private.knowledge_article_access_v27(article_id,workspace_id,'edit') or private.has_workspace_permission(workspace_id,'delete_knowledge'));
+drop policy if exists knowledge_translations_select on public.knowledge_version_translations;
+create policy knowledge_translations_select on public.knowledge_version_translations for select to authenticated using(exists(select 1 from public.knowledge_article_versions v where v.id=version_id and v.article_id=knowledge_version_translations.article_id and v.workspace_id=knowledge_version_translations.workspace_id));
+drop policy if exists knowledge_media_select on public.knowledge_media;
+create policy knowledge_media_select on public.knowledge_media for select to authenticated using(private.knowledge_media_read_v27(article_id,workspace_id,id));
+drop policy if exists knowledge_media_insert on public.knowledge_media;
+create policy knowledge_media_insert on public.knowledge_media for insert to authenticated with check(uploaded_by=auth.uid() and private.knowledge_article_access_v27(article_id,workspace_id,'edit'));
+drop policy if exists knowledge_media_delete on public.knowledge_media;
+create policy knowledge_media_delete on public.knowledge_media for delete to authenticated using(private.has_workspace_permission(workspace_id,'delete_knowledge') or (private.knowledge_article_access_v27(article_id,workspace_id,'edit') and not exists(select 1 from public.knowledge_article_versions v where v.article_id=knowledge_media.article_id and v.status in ('published','archived') and v.content_blocks @> jsonb_build_array(jsonb_build_object('type','image','media_id',knowledge_media.id::text)))));
+create or replace function private.has_any_knowledge_permission(p_workspace uuid)
+returns boolean language sql stable set search_path=public,private,pg_temp as $$
+select private.has_workspace_permission(p_workspace,'view_knowledge') or private.has_workspace_permission(p_workspace,'create_knowledge') or private.has_workspace_permission(p_workspace,'edit_knowledge') or private.has_workspace_permission(p_workspace,'edit_own_knowledge') or private.has_workspace_permission(p_workspace,'delete_knowledge') or private.has_workspace_permission(p_workspace,'publish_own_knowledge')
+$$;
+-- Preserve the existing implementation of all non-Knowledge branches.
+do $ddl$
+declare n text; d text; a text; b text; pos int; stop_pos int;
+begin
+ foreach n in array array['can_view_evidence_object','can_upload_evidence_object','can_manage_evidence_object'] loop
+ d:=pg_get_functiondef(to_regprocedure('private.'||n||'(text)'));
+ pos:=strpos(d,'elsif v_scope=''knowledge'' then');
+ if pos=0 then raise exception 'Unexpected Storage function %',n; end if;
+ stop_pos:=strpos(substr(d,pos),'end if;');
+ if stop_pos=0 then raise exception 'Unexpected Storage function ending %',n; end if;
+ b:=case n when 'can_view_evidence_object' then 'elsif v_scope=''knowledge'' then return private.knowledge_article_access_v27(v_parent,v_workspace,''edit'') or private.has_workspace_permission(v_workspace,''delete_knowledge'') or exists(select 1 from public.knowledge_media km where km.article_id=v_parent and km.workspace_id=v_workspace and km.storage_path=p_name and private.knowledge_media_read_v27(v_parent,v_workspace,km.id)); '
+ when 'can_upload_evidence_object' then 'elsif v_scope=''knowledge'' then return private.knowledge_article_access_v27(v_parent,v_workspace,''edit''); '
+ else 'elsif v_scope=''knowledge'' then return private.has_workspace_permission(v_workspace,''delete_knowledge'') or (private.knowledge_article_access_v27(v_parent,v_workspace,''edit'') and not exists(select 1 from public.knowledge_media km join public.knowledge_article_versions v on v.article_id=km.article_id where km.storage_path=p_name and km.workspace_id=v_workspace and km.article_id=v_parent and v.status in (''published'',''archived'') and v.content_blocks @> jsonb_build_array(jsonb_build_object(''type'',''image'',''media_id'',km.id::text)))); ' end;
+ execute substr(d,1,pos-1)||b||substr(d,pos+stop_pos-1);
+ end loop;
+end $ddl$;
+drop policy if exists jira_evidence_delete on storage.objects;
+create policy jira_evidence_delete on storage.objects for delete to authenticated using(bucket_id='jira-evidence' and (private.can_manage_evidence_object(name) or (split_part(name,'/',2)<>'knowledge' and owner=auth.uid())));
+-- Patch the existing RPC authorization only, preserving the normalizer and version logic.
+do $ddl$
+declare d text; a text; b text; f regprocedure;
+begin
+ f:='public.create_knowledge_draft_version(uuid,text)'::regprocedure;
+ d:=pg_get_functiondef(f);a:='private.has_workspace_permission(a.workspace_id,''edit_knowledge'')';b:='private.knowledge_can_edit_v27(a.workspace_id,a.created_by,a.active_version_id)';
+ if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected draft RPC'; end if;execute replace(d,a,b);end if;
+ f:='public.update_knowledge_draft_version(uuid,text,text,text,text,jsonb,text[],uuid,uuid,uuid)'::regprocedure;
+ d:=pg_get_functiondef(f);a:='private.has_workspace_permission(v.workspace_id,''edit_knowledge'')';b:='private.knowledge_can_edit_v27(v.workspace_id,a.created_by,a.active_version_id)';
+ if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected update RPC';end if;execute replace(d,a,b);end if;
+ f:='public.publish_knowledge_version(uuid)'::regprocedure;
+ d:=pg_get_functiondef(f);a:='if not private.has_workspace_permission(v.workspace_id,''edit_knowledge'') and not creator_initial then';b:='if not private.knowledge_can_publish_v27(v.workspace_id,a.created_by,a.active_version_id) then';
+ if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected publish RPC';end if;execute replace(d,a,b);end if;
+ f:='public.discard_knowledge_draft_version(uuid)'::regprocedure;
+ d:=pg_get_functiondef(f);a:='if not private.has_workspace_permission(v.workspace_id,''edit_knowledge'') and not creator_initial then';b:='if not private.knowledge_can_edit_v27(v.workspace_id,a.created_by,a.active_version_id) then';
+ if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected discard RPC';end if;execute replace(d,a,b);end if;
+end $ddl$;
+create or replace function private.audit_knowledge_version()
+returns trigger language plpgsql security definer set search_path=public,pg_temp as $$
+declare evt text; actor uuid:=coalesce(auth.uid(),new.updated_by,new.created_by);
+begin
+ if tg_op='INSERT' then evt:='created';
+ elsif old.status is distinct from new.status and new.status='published' then evt:=case when old.status='archived' then 'restored' else 'published' end;
+ elsif old.status is distinct from new.status and new.status='archived' then evt:='archived';
+ else evt:='updated';end if;
+ insert into public.knowledge_version_events(workspace_id,article_id,version_id,event_type,note,actor_id,actor_name,actor_was_owner)
+ values(new.workspace_id,new.article_id,new.id,evt,new.change_note,actor,(select p.full_name from public.profiles p where p.id=actor),(select a.created_by=actor from public.knowledge_articles a where a.id=new.article_id));
+ return new;
+end $$;
+notify pgrst,'reload schema';
+
+-- jira_v17_30_27_knowledge_audit_retention
+alter function private.guard_knowledge_article() security definer;
+alter function private.guard_knowledge_article() set search_path to pg_catalog,public,private,pg_temp;
+revoke all on function private.guard_knowledge_article() from public,anon,authenticated;
+alter function private.guard_knowledge_version() security definer;
+alter function private.guard_knowledge_version() set search_path to pg_catalog,public,private,pg_temp;
+revoke all on function private.guard_knowledge_version() from public,anon,authenticated;
+alter table public.knowledge_version_events add column if not exists version_number integer;
+update public.knowledge_version_events e set version_number=v.version_number from public.knowledge_article_versions v where v.id=e.version_id and e.version_number is null;
+alter table public.knowledge_version_events alter column version_id drop not null;
+alter table public.knowledge_version_events drop constraint if exists knowledge_version_events_version_id_fkey;
+alter table public.knowledge_version_events add constraint knowledge_version_events_version_id_fkey foreign key(version_id) references public.knowledge_article_versions(id) on delete set null;
+alter table public.knowledge_version_events drop constraint if exists knowledge_version_events_event_type_check;
+alter table public.knowledge_version_events add constraint knowledge_version_events_event_type_check check(event_type in ('created','updated','published','archived','restored','discarded'));
+create or replace function private.audit_knowledge_version()
+returns trigger language plpgsql security definer set search_path=public,pg_temp as $$
+declare evt text; actor uuid:=coalesce(auth.uid(),new.updated_by,new.created_by);
+begin
+ if tg_op='INSERT' then evt:='created';
+ elsif old.status is distinct from new.status and new.status='published' then evt:=case when old.status='archived' then 'restored' else 'published' end;
+ elsif old.status is distinct from new.status and new.status='archived' then evt:='archived';
+ else evt:='updated';end if;
+ insert into public.knowledge_version_events(workspace_id,article_id,version_id,event_type,note,actor_id,actor_name,actor_was_owner,version_number)
+ values(new.workspace_id,new.article_id,new.id,evt,new.change_note,actor,(select p.full_name from public.profiles p where p.id=actor),(select a.created_by=actor from public.knowledge_articles a where a.id=new.article_id),new.version_number);
+ return new;
+end $$;
+create or replace function private.audit_discarded_knowledge_v27()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if old.status='draft' and exists(select 1 from public.knowledge_articles a where a.id=old.article_id) then
+ insert into public.knowledge_version_events(workspace_id,article_id,version_id,event_type,note,actor_id,actor_name,actor_was_owner,version_number)
+ values(old.workspace_id,old.article_id,null,'discarded',old.change_note,auth.uid(),(select p.full_name from public.profiles p where p.id=auth.uid()),(select a.created_by=auth.uid() from public.knowledge_articles a where a.id=old.article_id),old.version_number);
+ end if;return old;
+end $$;
+revoke all on function private.audit_discarded_knowledge_v27() from public,anon,authenticated;
+drop trigger if exists trg_audit_discarded_knowledge_v27 on public.knowledge_article_versions;
+create trigger trg_audit_discarded_knowledge_v27 before delete on public.knowledge_article_versions for each row execute function private.audit_discarded_knowledge_v27();
+do $ddl$ declare d text:=pg_get_functiondef('public.create_knowledge_draft_version(uuid,text)'::regprocedure); a text:='select coalesce(max(version_number),0)+1 into v_no from public.knowledge_article_versions where article_id=a.id;'; b text:='select greatest(coalesce((select max(version_number) from public.knowledge_article_versions where article_id=a.id),0),coalesce((select max(version_number) from public.knowledge_version_events where article_id=a.id),0))+1 into v_no;';begin if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected numbering';end if; execute replace(replace(d,a,b),'where id=p_article_id;if not found','where id=p_article_id for update;if not found');end if;end $ddl$;
+notify pgrst,'reload schema';
+-- jira_v17_30_27_destination_routing_context
+create or replace function private.helpdesk_member_context(p_workspace uuid,p_user uuid)
+returns text language sql stable security definer set search_path=public,pg_temp as $$
+select concat_ws(' ',case when wm.active and wm.helpdesk_auto_assign_enabled and coalesce(wr.code,'')<>'helpdesk_requester' and coalesce(wr.base_role::text,wm.role::text)<>'consulta' and p.use_position_description_for_routing and length(btrim(coalesce(p.position_description,'')))>=12 then btrim(p.position_description) else wm.helpdesk_routing_description end,coalesce(jt.name,p.job_title),d.name,jt.description,wr.name,wr.description,wm.role::text)
+from public.workspace_members wm left join public.profiles p on p.id=wm.user_id left join public.staff_job_titles jt on jt.id=wm.job_title_id and jt.workspace_id=wm.workspace_id left join public.staff_destinations d on d.id=wm.destination_id and d.workspace_id=wm.workspace_id left join public.workspace_roles wr on wr.id=wm.role_id and wr.workspace_id=wm.workspace_id where wm.workspace_id=p_workspace and wm.user_id=p_user
+$$;
+revoke all on function private.helpdesk_member_context(uuid,uuid) from public,anon,authenticated;
+do $$ begin if exists(select 1 from pg_publication where pubname='supabase_realtime') and not exists(select 1 from pg_publication_tables where pubname='supabase_realtime' and schemaname='public' and tablename='staff_destinations') then alter publication supabase_realtime add table public.staff_destinations; end if; end $$;
+notify pgrst,'reload schema';
+

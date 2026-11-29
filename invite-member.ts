@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PROD_APP_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings"] as const;
 
 function safeRedirect(value:unknown){
   try{
@@ -77,6 +77,8 @@ Deno.serve(async(req:Request)=>{
     }
 
     const jobTitleId=body.job_title_id?String(body.job_title_id):null;
+    const destinationId=body.destination_id?String(body.destination_id):null;
+    if(destinationId){const {data,error}=await admin.from("staff_destinations").select("id,active").eq("workspace_id",workspaceId).eq("id",destinationId).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Destino inválido.");}
     let jobTitle=String(body.job_title??"").trim();
     if(jobTitleId){
       const {data:position,error:positionError}=await admin.from("staff_job_titles").select("id,name,active").eq("workspace_id",workspaceId).eq("id",jobTitleId).maybeSingle();
@@ -99,12 +101,12 @@ Deno.serve(async(req:Request)=>{
       return new Response(JSON.stringify({error:"Solo un Superadmin puede otorgar Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
-    const overrides=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra);
+    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge"].includes(k))):rawPermissions;
     const roleDefaults:Record<string,boolean>={};
     for(const key of PERMISSIONS)roleDefaults[key]=memberPermission({role:role.base_role,permissions:{}},role,key);
     const effective={...roleDefaults,...overrides};
     const productPermissionKeys=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_products"];
-    const needsProducts=role.code==="superadmin"||productPermissionKeys.some(key=>Boolean(effective[key]));
+    const needsProducts=role.code!=="helpdesk_requester"&&(role.code==="superadmin"||productPermissionKeys.some(key=>Boolean(effective[key])));
     const requestedProductIds=Array.isArray(body.product_ids)?[...new Set(body.product_ids.map(String))]:[];
     const allProducts=role.code==="superadmin"?true:needsProducts?Boolean(body.all_products):false;
     const productIds=needsProducts?requestedProductIds:[];
@@ -176,7 +178,7 @@ Deno.serve(async(req:Request)=>{
     }
 
     const {error:memberError}=await admin.from("workspace_members").upsert({
-      workspace_id:workspaceId,user_id:user.id,role:role.base_role,role_id:role.id,active:true,job_title_id:jobTitleId,
+      workspace_id:workspaceId,user_id:user.id,role:role.base_role,role_id:role.id,active:true,job_title_id:jobTitleId,destination_id:destinationId,
       all_products:allProducts,permissions:overrides,
       helpdesk_routing_description:routingDescription,
       helpdesk_auto_assign_enabled:autoAssign,

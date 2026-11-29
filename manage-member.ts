@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PLATFORM_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings"] as const;
 function randomPassword(){const chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";const a=new Uint32Array(18);crypto.getRandomValues(a);return Array.from(a,n=>chars[n%chars.length]).join("")}
 function memberPermission(member:any,role:any,permission:string){
   if(member?.role==="superadmin")return true;
@@ -44,7 +44,7 @@ Deno.serve(async(req:Request)=>{
     if(callerError)throw callerError;
     const {data:callerRole}=caller?.role_id?await admin.from("workspace_roles").select("*").eq("id",caller.role_id).maybeSingle():{data:null};
     if(!caller?.active||!memberPermission(caller,callerRole,"manage_staff"))return new Response(JSON.stringify({error:"No tienes permiso para administrar Staff en este workspace."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
-    const {data:target,error:targetError}=await admin.from("workspace_members").select("role,role_id,active,all_products,permissions,job_title_id,helpdesk_routing_description,helpdesk_auto_assign_enabled,helpdesk_daily_limit,helpdesk_active_limit,helpdesk_overflow_mode,helpdesk_overflow_user_id").eq("workspace_id",workspaceId).eq("user_id",targetUserId).maybeSingle();
+    const {data:target,error:targetError}=await admin.from("workspace_members").select("role,role_id,active,all_products,permissions,job_title_id,destination_id,helpdesk_routing_description,helpdesk_auto_assign_enabled,helpdesk_daily_limit,helpdesk_active_limit,helpdesk_overflow_mode,helpdesk_overflow_user_id").eq("workspace_id",workspaceId).eq("user_id",targetUserId).maybeSingle();
     if(targetError)throw targetError;
     if(!target)throw new Error("El usuario no pertenece al workspace.");
     if(target.role==="superadmin"&&caller.role!=="superadmin")return new Response(JSON.stringify({error:"Solo un Superadmin puede modificar a otro Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
@@ -62,7 +62,9 @@ Deno.serve(async(req:Request)=>{
 
       const email=String(body.email||"").trim().toLowerCase();
       const fullName=String(body.full_name||"").trim();
-      const jobTitleId=body.job_title_id?String(body.job_title_id):null;
+      const jobTitleId=body.job_title_id===undefined?target.job_title_id:(body.job_title_id?String(body.job_title_id):null);
+      const destinationId=body.destination_id===undefined?target.destination_id:(body.destination_id?String(body.destination_id):null);
+      if(destinationId&&destinationId!==target.destination_id){const {data,error}=await admin.from("staff_destinations").select("id,active").eq("workspace_id",workspaceId).eq("id",destinationId).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Destino inválido.");}
       let jobTitle=String(body.job_title||"").trim();
       if(!email||!email.includes("@"))throw new Error("Ingresa un correo válido.");
       if(fullName.length>160||jobTitle.length>160)throw new Error("Nombre o puesto demasiado largo.");
@@ -87,7 +89,7 @@ Deno.serve(async(req:Request)=>{
         const {data:overflow}=await admin.from("workspace_members").select("user_id,active").eq("workspace_id",workspaceId).eq("user_id",overflowUserId).maybeSingle();
         if(!overflow?.active)throw new Error("El responsable de respaldo no está activo en este workspace.");
       }
-      const permissions=roleDef.code==="superadmin"||portal?{}:cleanPermissions(body.permissions);
+      const rawPermissions=roleDef.code==="superadmin"?{}:cleanPermissions(body.permissions??target.permissions);const permissions=portal?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge"].includes(k))):rawPermissions;
       const allProducts=roleDef.code==="superadmin"?true:portal?false:Boolean(body.all_products);
       let productIds=portal||allProducts?[]:(Array.isArray(body.product_ids)?[...new Set(body.product_ids.map((x:any)=>String(x)).filter(Boolean))]:[]);
       if(productIds.length){
@@ -116,7 +118,7 @@ Deno.serve(async(req:Request)=>{
       };
       try{
         const {error:memberError}=await admin.from("workspace_members").update({
-          role_id:roleDef.id,role:roleDef.base_role,active:body.active!==false,all_products:allProducts,permissions,job_title_id:jobTitleId,
+          role_id:roleDef.id,role:roleDef.base_role,active:body.active!==false,all_products:allProducts,permissions,job_title_id:jobTitleId,destination_id:destinationId,
           helpdesk_routing_description:portal?null:(routingDescription||null),helpdesk_auto_assign_enabled:autoAssign,
           helpdesk_daily_limit:dailyLimit,helpdesk_active_limit:activeLimit,helpdesk_overflow_mode:overflowMode,
           helpdesk_overflow_user_id:overflowUserId
