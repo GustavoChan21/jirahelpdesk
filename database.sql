@@ -17734,3 +17734,24 @@ revoke all on function private.helpdesk_member_context(uuid,uuid) from public,an
 do $$ begin if exists(select 1 from pg_publication where pubname='supabase_realtime') and not exists(select 1 from pg_publication_tables where pubname='supabase_realtime' and schemaname='public' and tablename='staff_destinations') then alter publication supabase_realtime add table public.staff_destinations; end if; end $$;
 notify pgrst,'reload schema';
 
+
+-- v17.30.29: vacation permissions and Knowledge assistant labels
+create or replace function private.role_default_permission(p_role public.app_role,p_permission text)
+returns boolean language sql immutable security invoker set search_path=public,pg_temp as $$
+select case
+when p_role='superadmin' then true
+when p_permission='view_vacations' then p_role in ('admin','pm','dev','qa','consulta')
+when p_permission='request_vacations' then p_role in ('admin','pm','dev','qa')
+when p_role='admin' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk','manage_staff','manage_products','manage_settings','use_image_compressor')
+when p_role='pm' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk')
+when p_role='dev' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets')
+when p_role='qa' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','qa_review')
+when p_role='consulta' then p_permission in ('view_dashboard','view_tickets')
+else false end;
+$$;
+alter table public.workspace_settings add column if not exists knowledge_assistant_labels jsonb not null default '{}'::jsonb;
+do $$ begin
+if not exists(select 1 from pg_constraint where conrelid='public.workspace_settings'::regclass and conname='workspace_knowledge_assistant_labels_check') then
+alter table public.workspace_settings add constraint workspace_knowledge_assistant_labels_check check(jsonb_typeof(knowledge_assistant_labels)='object' and octet_length(knowledge_assistant_labels::text)<=8192);
+end if; end $$;
+notify pgrst,'reload schema';
