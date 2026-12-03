@@ -17866,3 +17866,42 @@ end $$;
 revoke all on function public.staff_vault_add_access(uuid,uuid,uuid,text,text,text,text,uuid,text,text) from public,anon;
 grant execute on function public.staff_vault_add_access(uuid,uuid,uuid,text,text,text,text,uuid,text,text) to authenticated;
 notify pgrst,'reload schema';
+
+
+-- v17.30.35: rotation of the vault key without deleting credentials.
+alter table public.staff_vault_settings add column if not exists key_epoch integer not null default 0;
+alter table public.staff_vault_settings add column if not exists reset_required boolean not null default false;
+create or replace function private.staff_vault_cipher_epoch_guard() returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+declare ep integer; begin
+ select key_epoch into ep from public.staff_vault_settings where workspace_id=new.workspace_id;
+ if not found then raise exception 'Configura la bóveda primero'; end if;
+ if ep>0 and left(new.cipher,length('v'||ep||':'))<>'v'||ep||':' then raise exception 'La clave de la bóveda cambió. Bloquea y vuelve a abrir la pestaña'; end if;
+ return new;
+end $$;
+revoke all on function private.staff_vault_cipher_epoch_guard() from public,anon,authenticated;
+drop trigger if exists staff_vault_cipher_epoch_guard on public.staff_vault_credentials;
+create trigger staff_vault_cipher_epoch_guard before insert or update of cipher on public.staff_vault_credentials for each row execute function private.staff_vault_cipher_epoch_guard();
+create or replace function private.staff_vault_rotate(p_workspace uuid,p_old_verifier text,p_salt text,p_verifier text,p_rows jsonb)
+returns integer language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare s public.staff_vault_settings%rowtype; ep integer; n integer;
+begin
+ if auth.uid() is null or not private.is_workspace_superadmin(p_workspace,auth.uid()) then raise exception 'Acceso no autorizado' using errcode='42501';end if;
+ if jsonb_typeof(p_rows) is distinct from 'array' or p_salt is null or length(p_salt)<>24 or p_verifier is null or length(p_verifier) not between 40 and 500 then raise exception 'Datos de rotación inválidos';end if;
+ lock table public.staff_vault_credentials in share row exclusive mode;
+ select * into s from public.staff_vault_settings where workspace_id=p_workspace for update;
+ if not found or s.verifier is distinct from p_old_verifier then raise exception 'La configuración cambió. Vuelve a abrir la bóveda';end if;
+ ep:=s.key_epoch+1;
+ select count(*) into n from public.staff_vault_credentials where workspace_id=p_workspace;
+ if jsonb_array_length(p_rows)<>n or (select count(distinct x.id) from jsonb_to_recordset(p_rows) x(id uuid,old_cipher text,new_cipher text))<>n or exists(select 1 from jsonb_to_recordset(p_rows) x(id uuid,old_cipher text,new_cipher text) left join public.staff_vault_credentials c on c.workspace_id=p_workspace and c.id=x.id where c.id is null or c.cipher is distinct from x.old_cipher or x.new_cipher is null or left(x.new_cipher,length('v'||ep||':'))<>'v'||ep||':' or length(x.new_cipher) not between 40 and 16000) then raise exception 'Los accesos cambiaron. Vuelve a intentar el cambio de clave';end if;
+ update public.staff_vault_settings set salt=p_salt,verifier=p_verifier,key_epoch=ep,reset_required=false where workspace_id=p_workspace;
+ update public.staff_vault_credentials c set cipher=x.new_cipher from jsonb_to_recordset(p_rows) x(id uuid,old_cipher text,new_cipher text) where c.workspace_id=p_workspace and c.id=x.id;
+ insert into public.staff_vault_events(workspace_id,actor_id,entity,entity_id,action) values(p_workspace,auth.uid(),'staff_vault_settings',p_workspace,'key_rotated');
+ return ep;
+end $$;
+revoke all on function private.staff_vault_rotate(uuid,text,text,text,jsonb) from public,anon;
+grant execute on function private.staff_vault_rotate(uuid,text,text,text,jsonb) to authenticated;
+create or replace function public.staff_vault_rotate(p_workspace uuid,p_old_verifier text,p_salt text,p_verifier text,p_rows jsonb)
+returns integer language sql security invoker set search_path=pg_catalog,public,private,pg_temp as $$ select private.staff_vault_rotate(p_workspace,p_old_verifier,p_salt,p_verifier,p_rows) $$;
+revoke all on function public.staff_vault_rotate(uuid,text,text,text,jsonb) from public,anon;
+grant execute on function public.staff_vault_rotate(uuid,text,text,text,jsonb) to authenticated;
+notify pgrst,'reload schema';
