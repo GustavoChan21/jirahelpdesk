@@ -17755,3 +17755,89 @@ if not exists(select 1 from pg_constraint where conrelid='public.workspace_setti
 alter table public.workspace_settings add constraint workspace_knowledge_assistant_labels_check check(jsonb_typeof(knowledge_assistant_labels)='object' and octet_length(knowledge_assistant_labels::text)<=8192);
 end if; end $$;
 notify pgrst,'reload schema';
+
+
+-- v17.30.31: Staff credential vault. Ciphertext only; master key stays in browser.
+create table if not exists public.staff_vault_settings (
+ workspace_id uuid primary key references public.workspaces(id) on delete cascade,
+ salt text not null check(length(salt)=24), verifier text not null check(length(verifier) between 40 and 500),
+ template jsonb not null default '{}'::jsonb check(jsonb_typeof(template)='object' and octet_length(template::text)<=16000)
+);
+create table if not exists public.staff_vault_people (
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ jira_user_id uuid, name text not null check(length(btrim(name)) between 1 and 200), email text not null default '' check(length(email)<=320),
+ unique(workspace_id,id), unique(workspace_id,jira_user_id)
+);
+create table if not exists public.staff_vault_platforms (
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ name text not null check(length(btrim(name)) between 1 and 200), url text not null check(length(url)<=2000 and url ~ '^https://'),
+ unique(workspace_id,id)
+);
+create unique index if not exists staff_vault_platform_name_uq on public.staff_vault_platforms(workspace_id,lower(btrim(name)));
+create table if not exists public.staff_vault_credentials (
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ person_id uuid not null, platform_id uuid not null, login text not null check(length(btrim(login)) between 1 and 320),
+ cipher text not null check(length(cipher) between 40 and 16000),
+ foreign key(workspace_id,person_id) references public.staff_vault_people(workspace_id,id) on delete restrict,
+ foreign key(workspace_id,platform_id) references public.staff_vault_platforms(workspace_id,id) on delete restrict
+);
+create index if not exists staff_vault_credential_person_idx on public.staff_vault_credentials(workspace_id,person_id);
+create index if not exists staff_vault_credential_platform_idx on public.staff_vault_credentials(workspace_id,platform_id);
+create table if not exists public.staff_vault_events (
+ id bigint generated always as identity primary key,workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ actor_id uuid, entity text not null, entity_id uuid not null, action text not null, created_at timestamptz not null default now()
+);
+create index if not exists staff_vault_events_workspace_idx on public.staff_vault_events(workspace_id,created_at desc,id desc);
+-- A person can link only to a current member of the same workspace; historical records survive removal.
+create or replace function private.staff_vault_guard_link() returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if tg_op='UPDATE' and (new.workspace_id<>old.workspace_id or new.id<>old.id) then raise exception 'Identidad inmutable'; end if;
+ if new.jira_user_id is not null and not exists(select 1 from public.workspace_members m where m.workspace_id=new.workspace_id and m.user_id=new.jira_user_id and m.active) then raise exception 'El perfil debe pertenecer al workspace y estar activo'; end if;
+ return new;
+end $$;
+revoke all on function private.staff_vault_guard_link() from public,anon,authenticated;
+drop trigger if exists staff_vault_guard_link on public.staff_vault_people;
+create trigger staff_vault_guard_link before insert or update on public.staff_vault_people for each row execute function private.staff_vault_guard_link();
+create or replace function private.staff_vault_audit() returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r record; begin
+ if tg_op='DELETE' then r:=old; else r:=new; end if;
+ insert into public.staff_vault_events(workspace_id,actor_id,entity,entity_id,action) values(r.workspace_id,auth.uid(),tg_table_name,r.id,lower(tg_op));
+ if tg_op='DELETE' then return old; end if; return new;
+end $$;
+revoke all on function private.staff_vault_audit() from public,anon,authenticated;
+do $$ declare t text; begin
+ foreach t in array array['staff_vault_people','staff_vault_platforms','staff_vault_credentials','staff_vault_settings','staff_vault_events'] loop
+ execute format('alter table public.%I enable row level security',t);
+ execute format('revoke all on public.%I from public,anon,authenticated',t);
+ execute format('drop policy if exists vault_admin on public.%I',t);
+ execute format('create policy vault_admin on public.%I for all to authenticated using (private.is_workspace_superadmin(workspace_id,auth.uid())) with check (private.is_workspace_superadmin(workspace_id,auth.uid()))',t);
+ if t in ('staff_vault_people','staff_vault_platforms','staff_vault_credentials') then
+ execute format('drop trigger if exists staff_vault_audit on public.%I',t);
+ execute format('create trigger staff_vault_audit after insert or update or delete on public.%I for each row execute function private.staff_vault_audit()',t);
+ end if;
+ end loop;
+end $$;
+grant select,insert,delete on public.staff_vault_people,public.staff_vault_platforms to authenticated;
+grant update(name,email,jira_user_id) on public.staff_vault_people to authenticated;
+grant update(name,url) on public.staff_vault_platforms to authenticated;
+grant select(id,workspace_id,person_id,platform_id,login) on public.staff_vault_credentials to authenticated;
+grant insert,delete on public.staff_vault_credentials to authenticated;
+grant update(platform_id,login,cipher) on public.staff_vault_credentials to authenticated;
+grant select,insert on public.staff_vault_settings to authenticated;
+grant update(template) on public.staff_vault_settings to authenticated;
+grant select on public.staff_vault_events to authenticated;
+-- Secret retrieval is audited; only ciphertext is returned. No master password in SQL or logs.
+create or replace function private.staff_vault_read_cipher(p_workspace uuid,p_id uuid) returns text language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare v text; begin
+ if auth.uid() is null or not private.is_workspace_superadmin(p_workspace,auth.uid()) then raise exception 'Acceso no autorizado' using errcode='42501'; end if;
+ select cipher into v from public.staff_vault_credentials where workspace_id=p_workspace and id=p_id;
+ if not found then raise exception 'Credencial no encontrada'; end if;
+ insert into public.staff_vault_events(workspace_id,actor_id,entity,entity_id,action) values(p_workspace,auth.uid(),'staff_vault_credentials',p_id,'cipher_requested');
+ return v;
+end $$;
+revoke all on function private.staff_vault_read_cipher(uuid,uuid) from public,anon;
+grant execute on function private.staff_vault_read_cipher(uuid,uuid) to authenticated;
+create or replace function public.staff_vault_read_cipher(p_workspace uuid,p_id uuid) returns text language sql security invoker set search_path=pg_catalog,public,private,pg_temp as $$ select private.staff_vault_read_cipher(p_workspace,p_id) $$;
+revoke all on function public.staff_vault_read_cipher(uuid,uuid) from public,anon;
+grant execute on function public.staff_vault_read_cipher(uuid,uuid) to authenticated;
+notify pgrst,'reload schema';
