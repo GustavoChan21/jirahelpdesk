@@ -17841,3 +17841,28 @@ create or replace function public.staff_vault_read_cipher(p_workspace uuid,p_id 
 revoke all on function public.staff_vault_read_cipher(uuid,uuid) from public,anon;
 grant execute on function public.staff_vault_read_cipher(uuid,uuid) to authenticated;
 notify pgrst,'reload schema';
+
+-- v17.30.32: Alta rápida de credenciales externas, atómica y protegida por RLS.
+create or replace function public.staff_vault_add_access(p_workspace uuid,p_person uuid,p_jira_user uuid,p_name text,p_email text,p_platform_name text,p_url text,p_credential uuid,p_login text,p_cipher text)
+returns uuid language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare v_person uuid; v_platform uuid; v_url text;
+begin
+ if auth.uid() is null or not private.is_workspace_superadmin(p_workspace,auth.uid()) then raise exception 'Acceso no autorizado' using errcode='42501'; end if;
+ if p_person is not null then
+  select id into v_person from public.staff_vault_people where workspace_id=p_workspace and id=p_person;
+  if not found then raise exception 'Colaborador no encontrado'; end if;
+ else
+  if p_jira_user is null then raise exception 'Selecciona un colaborador';end if;
+  insert into public.staff_vault_people(workspace_id,jira_user_id,name,email) values(p_workspace,p_jira_user,btrim(p_name),coalesce(p_email,'')) on conflict(workspace_id,jira_user_id) do nothing;
+  select id into v_person from public.staff_vault_people where workspace_id=p_workspace and jira_user_id=p_jira_user;
+ end if;
+ if nullif(btrim(p_platform_name),'') is null or nullif(btrim(p_login),'') is null then raise exception 'Completa plataforma y usuario';end if;
+ insert into public.staff_vault_platforms(workspace_id,name,url) values(p_workspace,btrim(p_platform_name),p_url) on conflict(workspace_id,lower(btrim(name))) do nothing;
+ select id,url into v_platform,v_url from public.staff_vault_platforms where workspace_id=p_workspace and lower(btrim(name))=lower(btrim(p_platform_name));
+ if v_url is distinct from p_url then raise exception 'La plataforma ya existe con otro enlace. Edita el catálogo de plataformas si necesitas cambiarlo'; end if;
+ insert into public.staff_vault_credentials(id,workspace_id,person_id,platform_id,login,cipher) values(p_credential,p_workspace,v_person,v_platform,btrim(p_login),p_cipher);
+ return v_person;
+end $$;
+revoke all on function public.staff_vault_add_access(uuid,uuid,uuid,text,text,text,text,uuid,text,text) from public,anon;
+grant execute on function public.staff_vault_add_access(uuid,uuid,uuid,text,text,text,text,uuid,text,text) to authenticated;
+notify pgrst,'reload schema';
