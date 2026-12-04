@@ -17905,3 +17905,47 @@ returns integer language sql security invoker set search_path=pg_catalog,public,
 revoke all on function public.staff_vault_rotate(uuid,text,text,text,jsonb) from public,anon;
 grant execute on function public.staff_vault_rotate(uuid,text,text,text,jsonb) to authenticated;
 notify pgrst,'reload schema';
+alter table public.staff_vault_credentials add column if not exists sort_order bigint;
+with ranks as (select id,row_number() over(partition by workspace_id,person_id order by id) as n from public.staff_vault_credentials) update public.staff_vault_credentials c set sort_order=r.n from ranks r where c.id=r.id and c.sort_order is null;
+alter table public.staff_vault_credentials alter column sort_order set not null;
+grant select(sort_order) on public.staff_vault_credentials to authenticated;
+create or replace function private.staff_vault_append_order() returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+begin
+ perform 1 from public.staff_vault_people where workspace_id=new.workspace_id and id=new.person_id for update;
+ select coalesce(max(sort_order),0)+1 into new.sort_order from public.staff_vault_credentials where workspace_id=new.workspace_id and person_id=new.person_id;
+ return new;
+end $$;
+revoke all on function private.staff_vault_append_order() from public,anon,authenticated;
+drop trigger if exists staff_vault_append_order on public.staff_vault_credentials;
+create trigger staff_vault_append_order before insert on public.staff_vault_credentials for each row execute function private.staff_vault_append_order();
+create or replace function private.staff_vault_reorder(p_workspace uuid,p_person uuid,p_ids uuid[],p_expected uuid[]) returns void language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare current_ids uuid[];begin
+ if auth.uid() is null or not private.is_workspace_superadmin(p_workspace,auth.uid()) then raise exception 'Acceso no autorizado' using errcode='42501';end if;
+ perform 1 from public.staff_vault_people where workspace_id=p_workspace and id=p_person for update;
+ if not found then raise exception 'Colaborador no encontrado';end if;
+ perform 1 from public.staff_vault_credentials where workspace_id=p_workspace and person_id=p_person for update;
+ select coalesce(array_agg(id order by sort_order,id),'{}'::uuid[]) into current_ids from public.staff_vault_credentials where workspace_id=p_workspace and person_id=p_person;
+ if current_ids is distinct from p_expected or p_ids is null or cardinality(p_ids)<>cardinality(current_ids) or (select count(distinct x) from unnest(p_ids) x)<>cardinality(current_ids) or not current_ids @> p_ids then raise exception 'Los accesos cambiaron. Actualiza el listado y vuelve a ordenar';end if;
+ update public.staff_vault_credentials c set sort_order=x.n from unnest(p_ids) with ordinality x(id,n) where c.workspace_id=p_workspace and c.person_id=p_person and c.id=x.id and c.sort_order<>x.n;
+end $$;
+revoke all on function private.staff_vault_reorder(uuid,uuid,uuid[],uuid[]) from public,anon;
+grant execute on function private.staff_vault_reorder(uuid,uuid,uuid[],uuid[]) to authenticated;
+create or replace function public.staff_vault_reorder(p_workspace uuid,p_person uuid,p_ids uuid[],p_expected uuid[]) returns void language sql security invoker set search_path=pg_catalog,private,pg_temp as $$ select private.staff_vault_reorder(p_workspace,p_person,p_ids,p_expected) $$;
+revoke all on function public.staff_vault_reorder(uuid,uuid,uuid[],uuid[]) from public,anon;
+grant execute on function public.staff_vault_reorder(uuid,uuid,uuid[],uuid[]) to authenticated;
+do $patch$
+declare d text:=pg_get_functiondef('private.guard_vacation_request()'::regprocedure); a int; b int; c int; fragment text;
+begin
+ a:=strpos(d,'    if new.date_blocks is distinct from old.date_blocks');b:=strpos(d,'    if not v_manage then'||chr(10)||'      if new.workspace_id is distinct from old.workspace_id');
+ if a=0 or b=0 then raise exception 'Unexpected vacation guard';end if;
+ if a<b then
+ c:=strpos(substr(d,b),'    end if;'||chr(10)||'  end if;')+b-1;
+ if c<b then raise exception 'Unexpected vacation guard ending';end if;
+ c:=c+length('    end if;'||chr(10));
+ fragment:=substr(d,a,b-a);
+ d:=substr(d,1,a-1)||substr(d,b,c-b)||fragment||substr(d,c);
+ d:=replace(d,'or new.assistant_recommendation is distinct from old.assistant_recommendation or new.assistant_analysis','or new.assistant_confidence is distinct from old.assistant_confidence or new.assistant_provider is distinct from old.assistant_provider or new.assistant_recommendation is distinct from old.assistant_recommendation or new.assistant_analysis');
+ execute d;
+ end if;
+end $patch$;
+notify pgrst,'reload schema';
