@@ -17949,3 +17949,93 @@ begin
  end if;
 end $patch$;
 notify pgrst,'reload schema';
+
+
+-- v17.30.37
+begin;
+-- v17.30.37: controlled Helpdesk reclassification and atomic AI ticket batches.
+create or replace function private.guard_helpdesk_requirement()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare
+  v_decision_context text:=coalesce(current_setting('app.helpdesk_requirement_decision',true),'');
+  v_old_proposal boolean:=old.category in ('module','feature','new_requirement');
+  v_new_proposal boolean:=new.category in ('module','feature','new_requirement');
+begin
+  if v_old_proposal then
+    if new.category is distinct from old.category or new.request_type_id is distinct from old.request_type_id then raise exception 'A product proposal cannot change category after creation'; end if;
+    if row(new.status,new.assigned_to,new.due_at) is distinct from row(old.status,old.assigned_to,old.due_at) then
+      if not (v_decision_context='1' and new.status='closed' and new.assigned_to is not distinct from old.assigned_to and new.due_at is not distinct from old.due_at) then raise exception 'Product proposals do not use the operational Helpdesk status/SLA workflow'; end if;
+    end if;
+    if row(new.proposal_status,new.decision_by,new.decision_at,new.decision_note,new.converted_ticket_id,new.converted_ticket_key)
+       is distinct from row(old.proposal_status,old.decision_by,old.decision_at,old.decision_note,old.converted_ticket_id,old.converted_ticket_key)
+       and v_decision_context<>'1' then raise exception 'Use the requirement decision action to accept or reject this proposal'; end if;
+  elsif v_new_proposal then
+    if auth.uid() is null or not (private.has_workspace_permission(old.workspace_id,'manage_helpdesk') or (old.requester_user_id=auth.uid() and private.is_workspace_member(old.workspace_id))) then raise exception 'No autorizado para reclasificar la solicitud' using errcode='42501';end if;
+    if row(new.id,new.workspace_id,new.requester_user_id,new.ticket_key,new.ticket_number,new.created_at) is distinct from row(old.id,old.workspace_id,old.requester_user_id,old.ticket_key,old.ticket_number,old.created_at) then raise exception 'No se puede modificar la identidad de la solicitud';end if;
+    if old.converted_ticket_id is not null or old.converted_ticket_key is not null or old.proposal_status in ('accepted_backlog','rejected') then raise exception 'La solicitud ya tiene una decisión o un ticket vinculado';end if;
+    if new.category <> 'new_requirement' or not exists(select 1 from public.helpdesk_request_types rt where rt.id=new.request_type_id and rt.workspace_id=old.workspace_id and rt.active and rt.code='requirement') then raise exception 'Selecciona el tipo Nuevo Requerimiento';end if;
+    new.status:='created';new.proposal_status:='pending';new.assigned_to:=null;new.due_at:=null;
+    new.first_response_at:=null;new.reviewed_at:=null;new.attended_at:=null;new.resolved_at:=null;new.closed_at:=null;
+    new.decision_by:=null;new.decision_at:=null;new.decision_note:=null;new.converted_ticket_id:=null;new.converted_ticket_key:=null;
+    new.assignment_source:=null;new.assignment_reason:=null;new.assignment_confidence:=null;new.assignment_queued_at:=null;new.assignment_last_routed_at:=null;
+    update public.helpdesk_assignment_queue set status='cancelled',reason='Reclasificada como nuevo requerimiento',suggested_user_id=null,assigned_user_id=null,assigned_at=null,updated_at=now() where helpdesk_ticket_id=old.id and workspace_id=old.workspace_id;
+    insert into public.helpdesk_activity(helpdesk_ticket_id,actor_id,action,from_value,to_value) values(old.id,auth.uid(),'category_changed',old.category,new.category);
+  elsif row(new.proposal_status,new.decision_by,new.decision_at,new.decision_note,new.converted_ticket_id,new.converted_ticket_key) is distinct from row(old.proposal_status,old.decision_by,old.decision_at,old.decision_note,old.converted_ticket_id,old.converted_ticket_key) then
+    raise exception 'Los campos de decisión requieren un nuevo requerimiento';
+  end if;
+  return new;
+end $$;
+revoke all on function private.guard_helpdesk_requirement() from public,anon,authenticated;
+-- The preceding trigger validates the actor and normalizes every workflow field.
+do $patch$
+declare d text:=pg_get_functiondef('private.guard_helpdesk_requester_update()'::regprocedure);
+ a text:='  if v_requester then'; b text:='  if v_requester and old.category not in (''module'',''feature'',''new_requirement'') and new.category=''new_requirement'' and new.status=''created'' and new.proposal_status=''pending'' then return new; end if;'||chr(10)||'  if v_requester then';
+begin if strpos(d,b)=0 then if strpos(d,a)=0 then raise exception 'Unexpected Helpdesk guard';end if;execute replace(d,a,b);end if;end $patch$;
+
+create or replace function public.validate_ai_ticket_scope(p_workspace uuid,p_product uuid,p_owner uuid,p_sprint uuid default null)
+returns boolean language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if auth.uid() is null or not private.has_workspace_permission(p_workspace,'manage_sprints') or not private.has_workspace_permission(p_workspace,'create_tickets') or not private.has_workspace_permission(p_workspace,'edit_tickets') or not private.has_workspace_permission(p_workspace,'view_tickets') then raise exception 'No autorizado para crear tickets masivos' using errcode='42501';end if;
+ if not private.has_product_access(p_workspace,p_product) or not exists(select 1 from public.products p where p.id=p_product and p.workspace_id=p_workspace) then raise exception 'Producto no autorizado' using errcode='42501';end if;
+ if p_owner is null or not exists(select 1 from public.workspace_members m where m.workspace_id=p_workspace and m.user_id=p_owner and m.active and private.member_has_permission(p_workspace,m.user_id,'edit_tickets') and (m.role='superadmin' or m.all_products or exists(select 1 from public.workspace_member_products mp where mp.workspace_id=p_workspace and mp.user_id=m.user_id and mp.product_id=p_product))) then raise exception 'Responsable sin acceso al producto';end if;
+ if p_sprint is not null and not exists(select 1 from public.sprints s where s.id=p_sprint and s.workspace_id=p_workspace and s.status='active') then raise exception 'El sprint ya no está activo';end if;
+ return true;
+end $$;
+revoke all on function public.validate_ai_ticket_scope(uuid,uuid,uuid,uuid) from public,anon;
+grant execute on function public.validate_ai_ticket_scope(uuid,uuid,uuid,uuid) to authenticated;
+
+create or replace function public.create_ai_ticket_batch(p_workspace uuid,p_product uuid,p_owner uuid,p_sprint uuid,p_rows jsonb)
+returns jsonb language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare r jsonb;v_id uuid;v_key text;v_title text;v_description text;v_type public.ticket_type;v_priority public.ticket_priority;v_status public.ticket_status;v_keys text[]:='{}';v_existing public.tickets%rowtype;v_created int:=0;
+begin
+ perform public.validate_ai_ticket_scope(p_workspace,p_product,p_owner,p_sprint);
+ if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 50 or octet_length(p_rows::text)>300000 then raise exception 'Lote inválido (máximo 50 tickets)';end if;
+ if (select count(distinct x->>'id') from jsonb_array_elements(p_rows) x)<>jsonb_array_length(p_rows) then raise exception 'Identificadores de lote duplicados';end if;
+ if p_sprint is not null then
+   perform 1 from public.sprints s where s.id=p_sprint and s.workspace_id=p_workspace and s.status='active' for share;
+   if not found then raise exception 'El sprint ya no está activo';end if;
+ end if;
+ v_status:=case when p_sprint is null then 'backlog'::public.ticket_status else 'todo'::public.ticket_status end;
+ for r in select value from jsonb_array_elements(p_rows) loop
+   v_id:=(r->>'id')::uuid;v_title:=btrim(coalesce(r->>'title',''));v_description:=nullif(btrim(coalesce(r->>'description','')),'');
+   if v_id is null or length(v_title) not between 1 and 220 or length(coalesce(v_description,''))>4000 then raise exception 'Título o descripción inválidos';end if;
+   v_type:=coalesce(r->>'type','task')::public.ticket_type;v_priority:=coalesce(r->>'priority','medium')::public.ticket_priority;
+   -- Serialize retries of the same client-generated identifier before allocating a folio.
+   perform pg_advisory_xact_lock(hashtextextended(v_id::text,173037));
+   select * into v_existing from public.tickets where id=v_id;
+   if found then
+     if row(v_existing.workspace_id,v_existing.product_id,v_existing.reporter_id,v_existing.dev_owner_id,v_existing.sprint_id,v_existing.title,v_existing.description,v_existing.type,v_existing.priority) is distinct from row(p_workspace,p_product,auth.uid(),p_owner,p_sprint,v_title,v_description,v_type,v_priority) then raise exception 'Identificador de lote ya utilizado con otros datos';end if;
+     v_key:=v_existing.ticket_key;
+   else
+     insert into public.tickets(id,workspace_id,product_id,reporter_id,dev_owner_id,sprint_id,title,description,type,priority,status) values(v_id,p_workspace,p_product,auth.uid(),p_owner,p_sprint,v_title,v_description,v_type,v_priority,v_status) returning ticket_key into v_key;
+     v_created:=v_created+1;
+   end if;
+   v_keys:=array_append(v_keys,v_key);
+ end loop;
+ return jsonb_build_object('ok',true,'created',v_created,'total',cardinality(v_keys),'ticket_keys',to_jsonb(v_keys));
+end $$;
+revoke all on function public.create_ai_ticket_batch(uuid,uuid,uuid,uuid,jsonb) from public,anon;
+grant execute on function public.create_ai_ticket_batch(uuid,uuid,uuid,uuid,jsonb) to authenticated;
+notify pgrst,'reload schema';
+
+commit;
