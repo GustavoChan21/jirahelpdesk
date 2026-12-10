@@ -1,8 +1,8 @@
 {
   "name": "jira-interno-trobbu-github-pages",
   "private": true,
-  "version": "17.30.38",
-  "description": "Jira Interno TROBBU v17.30.38 — reportes IA formateados, copia y dashboard HTML.",
+  "version": "17.30.39",
+  "description": "Jira Interno TROBBU v17.30.39 — visibilidad, decisiones y contadores de nuevos requerimientos en Helpdesk.",
   "scripts": {
     "serve": "python3 -m http.server 8080"
   },
