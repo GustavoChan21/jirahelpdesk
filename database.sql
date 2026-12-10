@@ -18039,3 +18039,55 @@ grant execute on function public.create_ai_ticket_batch(uuid,uuid,uuid,uuid,json
 notify pgrst,'reload schema';
 
 commit;
+-- Allow pending product proposals to return to the operational workflow.
+do $patch$
+declare d text:=pg_get_functiondef('private.guard_helpdesk_requirement()'::regprocedure);
+a text:='  if v_old_proposal then';
+b text:=$branch$  if v_old_proposal and not v_new_proposal then
+    if auth.uid() is null or not (private.has_workspace_permission(old.workspace_id,'manage_helpdesk') or (old.requester_user_id=auth.uid() and private.is_workspace_member(old.workspace_id))) then raise exception 'No autorizado para reclasificar la solicitud' using errcode='42501';end if;
+    if row(new.id,new.workspace_id,new.requester_user_id,new.ticket_key,new.ticket_number,new.created_at) is distinct from row(old.id,old.workspace_id,old.requester_user_id,old.ticket_key,old.ticket_number,old.created_at) then raise exception 'No se puede modificar la identidad de la solicitud';end if;
+    if old.status<>'created' or coalesce(old.proposal_status,'pending')<>'pending' or old.converted_ticket_id is not null or old.converted_ticket_key is not null or old.decision_at is not null or old.decision_by is not null then raise exception 'Solo se pueden reclasificar requerimientos pendientes sin decisión ni ticket vinculado';end if;
+    if not exists(select 1 from public.helpdesk_request_types rt where rt.id=new.request_type_id and rt.workspace_id=old.workspace_id and rt.active and rt.code<>'requirement' and new.category=case rt.code when 'incident' then 'incident' when 'access' then 'access' when 'configuration' then 'configuration' else 'general' end) then raise exception 'Selecciona un tipo de soporte operativo válido';end if;
+    new.status:='created';new.proposal_status:=null;new.assigned_to:=null;new.due_at:=null;
+    new.first_response_at:=null;new.reviewed_at:=null;new.attended_at:=null;new.resolved_at:=null;new.closed_at:=null;
+    new.decision_by:=null;new.decision_at:=null;new.decision_note:=null;new.converted_ticket_id:=null;new.converted_ticket_key:=null;
+    new.assignment_source:=null;new.assignment_reason:=null;new.assignment_confidence:=null;new.assignment_queued_at:=null;new.assignment_last_routed_at:=null;
+    if coalesce((select helpdesk_auto_assignment_enabled from public.workspace_settings where workspace_id=new.workspace_id),true) then
+      new.assignment_source:='queue';new.assignment_reason:='Pendiente de análisis automático por reclasificación.';new.assignment_queued_at:=now();
+    end if;
+    insert into public.helpdesk_activity(helpdesk_ticket_id,actor_id,action,from_value,to_value) values(old.id,auth.uid(),'category_changed',old.category,new.category);
+  elsif v_old_proposal then$branch$;
+begin
+ if strpos(d,b)=0 then
+   if strpos(d,a)=0 then raise exception 'Unexpected Helpdesk guard';end if;
+   execute replace(d,a,b);
+ end if;
+end $patch$;
+-- The preceding trigger authorizes the transition and resets internal workflow fields.
+do $patch$
+declare d text:=pg_get_functiondef('private.guard_helpdesk_requester_update()'::regprocedure);
+a text:='  if v_requester then';
+b text:='  if v_requester and old.category in (''module'',''feature'',''new_requirement'') and new.category not in (''module'',''feature'',''new_requirement'') and new.status=''created'' and new.proposal_status is null then return new; end if;'||chr(10)||a;
+begin
+ if strpos(d,b)=0 then
+   if strpos(d,a)=0 then raise exception 'Unexpected requester guard';end if;
+   execute replace(d,a,b);
+ end if;
+end $patch$;
+create or replace function private.requeue_helpdesk_reclassified_support()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if old.category not in ('module','feature','new_requirement') or new.category in ('module','feature','new_requirement') then return new;end if;
+ if new.status='created' and new.assigned_to is null and new.assignment_source='queue' and coalesce((select helpdesk_auto_assignment_enabled from public.workspace_settings where workspace_id=new.workspace_id),true) then
+   insert into public.helpdesk_assignment_queue(workspace_id,helpdesk_ticket_id,status,reason,queued_at,updated_at)
+   values(new.workspace_id,new.id,'waiting',new.assignment_reason,coalesce(new.assignment_queued_at,now()),now())
+   on conflict(helpdesk_ticket_id) do update set status='waiting',reason=excluded.reason,queued_at=excluded.queued_at,updated_at=now(),suggested_user_id=null,assigned_user_id=null,assigned_at=null;
+ else
+   update public.helpdesk_assignment_queue set status='cancelled',reason='Reclasificada; autoasignación desactivada',suggested_user_id=null,assigned_user_id=null,assigned_at=null,updated_at=now() where helpdesk_ticket_id=new.id and workspace_id=new.workspace_id;
+ end if;
+ return new;
+end $$;
+revoke all on function private.requeue_helpdesk_reclassified_support() from public,anon,authenticated;
+drop trigger if exists trg_79_helpdesk_requeue_reclassified_support on public.helpdesk_tickets;
+create trigger trg_79_helpdesk_requeue_reclassified_support after update of category on public.helpdesk_tickets for each row execute function private.requeue_helpdesk_reclassified_support();
+notify pgrst,'reload schema';
