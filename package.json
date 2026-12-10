@@ -1,8 +1,8 @@
 {
   "name": "jira-interno-trobbu-github-pages",
   "private": true,
-  "version": "17.30.37",
-  "description": "Jira Interno TROBBU v17.30.37 — reclasificación Helpdesk y creación masiva de tickets con IA.",
+  "version": "17.30.38",
+  "description": "Jira Interno TROBBU v17.30.38 — reportes IA formateados, copia y dashboard HTML.",
   "scripts": {
     "serve": "python3 -m http.server 8080"
   },
