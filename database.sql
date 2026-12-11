@@ -18216,3 +18216,82 @@ do $$ declare t text;begin foreach t in array array['partner_people','partner_de
 end loop;end $$;
 notify pgrst,'reload schema';
 commit;
+-- v17.30.42: already applied to production. Structural migration only.
+-- Catalog data was obtained from INEGI mgee/ and mgem/{state} and stored in production.
+-- Customer records and photos are intentionally excluded from this public schema backup.
+alter table public.partner_people add column if not exists municipality text not null default '', add column if not exists city text not null default '', add column if not exists location_notes text not null default '';
+alter table public.partner_destinations add column if not exists facade_image text check(facade_image is null or (length(facade_image)<=1500000 and facade_image ~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'));
+create table if not exists public.partner_geo_states(
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ code text not null check(length(code) between 1 and 20),name text not null check(length(btrim(name)) between 1 and 150),
+ source text not null default 'manual' check(source in ('manual','INEGI')),
+ unique(workspace_id,code),unique(workspace_id,id)
+);
+create table if not exists public.partner_geo_municipalities(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ state_id uuid not null,code text not null check(length(code) between 1 and 30),name text not null check(length(btrim(name)) between 1 and 150),
+ source text not null default 'manual' check(source in ('manual','INEGI')),
+ unique(workspace_id,state_id,code),
+ foreign key(workspace_id,state_id) references public.partner_geo_states(workspace_id,id) on delete restrict
+);
+create index if not exists partner_geo_municipalities_state on public.partner_geo_municipalities(workspace_id,state_id,name);
+do $$ declare t text;begin foreach t in array array['partner_geo_states','partner_geo_municipalities'] loop
+ execute format('alter table public.%I enable row level security',t);
+ execute format('revoke all on public.%I from public,anon,authenticated',t);
+ execute format('grant select,insert,update,delete on public.%I to authenticated',t);
+ execute format('drop policy if exists partner_geo_read on public.%I',t);
+ execute format('drop policy if exists partner_geo_write on public.%I',t);
+ execute format('create policy partner_geo_read on public.%I for select to authenticated using (private.has_workspace_permission(workspace_id,''view_partners''))',t);
+ execute format('create policy partner_geo_write on public.%I for all to authenticated using (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,''manage_partner_inventory'')) with check (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,''manage_partner_inventory''))',t);
+ execute format('drop trigger if exists trg_partner_identity on public.%I',t);
+ execute format('create trigger trg_partner_identity before update on public.%I for each row execute function private.guard_partner_identity()',t);
+end loop;end $$;
+create or replace function public.import_partner_registry(p_workspace uuid,p_rows jsonb)
+returns jsonb language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare r jsonb; person uuid; dest uuid; unit uuid; prior uuid; prior_owner uuid; existing_count int; pcount int:=0; dcount int:=0; ucount int:=0; fcount int:=0; skipped int:=0; ccount int:=0; note text; nm text; em text; bd date; nkey text; unit_kind text;
+begin
+ if auth.uid() is null or not (private.has_workspace_permission(p_workspace,'view_partners') and private.has_workspace_permission(p_workspace,'create_partners') and private.has_workspace_permission(p_workspace,'manage_partner_inventory') and private.has_workspace_permission(p_workspace,'add_partner_comments')) then raise exception 'No autorizado para importar socios' using errcode='42501';end if;
+ if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 2500 or octet_length(p_rows::text)>2500000 then raise exception 'Archivo de importación inválido';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text,173042));
+ for r in select value from jsonb_array_elements(p_rows) loop
+  nm:=btrim(coalesce(r->>'full_name',''));em:=lower(btrim(coalesce(r->>'email','')));bd:=nullif(r->>'birth_date','')::date;
+  nkey:=lower(regexp_replace(translate(nm,'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'));
+  if nm='' or length(nm)>250 then raise exception 'Nombre inválido en la importación';end if;
+  select count(*) into existing_count from public.partner_people x where x.workspace_id=p_workspace and lower(regexp_replace(translate(btrim(x.full_name),'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'))=nkey;
+  if existing_count>1 then raise exception 'Hay socios homónimos existentes; revisa el catálogo antes de importar';end if;
+  person:=null;
+  select x.id into person from public.partner_people x where x.workspace_id=p_workspace and lower(regexp_replace(translate(btrim(x.full_name),'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'))=nkey limit 1;
+  if person is not null and exists(select 1 from public.partner_people x where x.id=person and x.birth_date is not null and bd is not null and x.birth_date<>bd) then raise exception 'Existe un homónimo con fecha de nacimiento diferente';end if;
+  if person is null then
+    insert into public.partner_people(workspace_id,full_name,country,state,birth_date,email,dial_code,phone,marital_status,credential_status,municipality,city,location_notes)
+    values(p_workspace,nm,coalesce(r->>'country',''),coalesce(r->>'state',''),bd,em,coalesce(r->>'dial_code','+52'),coalesce(r->>'phone',''),coalesce(r->>'marital_status',''),'Pendiente',coalesce(r->>'municipality',''),coalesce(r->>'city',''),coalesce(r->>'location_notes','')) returning id into person;
+    pcount:=pcount+1;
+  end if;
+  if nullif(r->>'destination','') is not null and nullif(r->>'label','') is not null and nullif(r->>'week','') is not null then
+    unit_kind:=r->>'kind';
+    if unit_kind not in ('villa','suite') then raise exception 'Tipo de unidad inválido';end if;
+    dest:=null;
+    select id into dest from public.partner_destinations where workspace_id=p_workspace and name=r->>'destination';
+    if dest is null then insert into public.partner_destinations(workspace_id,name) values(p_workspace,r->>'destination') returning id into dest;dcount:=dcount+1;end if;
+    unit:=null;
+    select id into unit from public.partner_units where workspace_id=p_workspace and destination_id=dest and kind=unit_kind and building=coalesce(r->>'building','') and floor=coalesce(r->>'floor','') and label=r->>'label';
+    if unit is null then insert into public.partner_units(workspace_id,destination_id,kind,building,floor,label,unit_type) values(p_workspace,dest,unit_kind,coalesce(r->>'building',''),coalesce(r->>'floor',''),r->>'label',coalesce(r->>'unit_type','')) returning id into unit;ucount:=ucount+1;end if;
+    prior:=null;prior_owner:=null;
+    select id,person_id into prior,prior_owner from public.partner_fractions where workspace_id=p_workspace and unit_id=unit and week=(r->>'week')::smallint and collection_status<>'Cancelado';
+    if prior is not null then
+      if prior_owner<>person then raise exception 'Una fracción tiene otro propietario; no se modificó ningún registro';end if;
+      skipped:=skipped+1;
+    else
+      insert into public.partner_fractions(workspace_id,person_id,unit_id,week,collection_status,settlement_date,document_status) values(p_workspace,person,unit,(r->>'week')::smallint,coalesce(r->>'collection_status','Pendiente'),nullif(r->>'settlement_date','')::date,coalesce(r->>'document_status','Pendiente'));fcount:=fcount+1;
+    end if;
+  end if;
+  note:=nullif(btrim(coalesce(r->>'note','')),'');
+  if note is not null and not exists(select 1 from public.partner_comments where workspace_id=p_workspace and person_id=person and body=note) then
+    insert into public.partner_comments(workspace_id,person_id,body) values(p_workspace,person,note);ccount:=ccount+1;
+  end if;
+ end loop;
+ return jsonb_build_object('people',pcount,'destinations',dcount,'units',ucount,'fractions',fcount,'existing_fractions',skipped,'comments',ccount);
+end $$;
+revoke all on function public.import_partner_registry(uuid,jsonb) from public,anon;
+grant execute on function public.import_partner_registry(uuid,jsonb) to authenticated;
+notify pgrst,'reload schema';
