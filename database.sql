@@ -18295,3 +18295,91 @@ end $$;
 revoke all on function public.import_partner_registry(uuid,jsonb) from public,anon;
 grant execute on function public.import_partner_registry(uuid,jsonb) to authenticated;
 notify pgrst,'reload schema';
+
+-- v17.30.43 — Bloques de alta independientes de unidades e importador ADARA
+begin;
+alter table public.partner_people add column if not exists registration_block text not null default '' check(registration_block='' or registration_block ~ '^B([1-9]|10)$');
+alter table public.partner_people add column if not exists adara_reference text not null default '' check(length(adara_reference)<=150);
+create unique index if not exists partner_people_adara_ref_unique on public.partner_people(workspace_id,lower(btrim(adara_reference))) where btrim(adara_reference)<>'';
+lock table public.partner_units,public.partner_fractions,public.partner_people in share row exclusive mode;
+do $merge$
+declare n_before bigint; n_after bigint; g record; keep uuid; marker record;
+begin
+ select count(*) into n_before from public.partner_fractions;
+ if exists(select 1 from public.partner_fractions f join public.partner_units u on u.id=f.unit_id where u.kind='villa' and upper(u.building) ~ '^B([1-9]|10)$' group by f.person_id having count(distinct upper(u.building))>1) then raise exception 'Hay socios con bloques contradictorios; se requiere revisión'; end if;
+ if exists(select 1 from public.partner_fractions f join public.partner_units u on u.id=f.unit_id where u.kind='villa' and (u.building='' or upper(u.building) ~ '^B([1-9]|10)$') and f.collection_status<>'Cancelado' group by u.workspace_id,u.destination_id,u.label,u.floor,f.week having count(*)>1) then raise exception 'Conflicto de titularidad al unificar unidades';end if;
+ update public.partner_people p set registration_block=s.block from (select f.person_id,f.workspace_id,min(upper(u.building)) block from public.partner_fractions f join public.partner_units u on u.id=f.unit_id where u.kind='villa' and upper(u.building) ~ '^B([1-9]|10)$' group by f.person_id,f.workspace_id) s where p.id=s.person_id and p.workspace_id=s.workspace_id and p.registration_block='';
+ for g in select distinct workspace_id,destination_id,label,floor from public.partner_units where kind='villa' and upper(building) ~ '^B([1-9]|10)$' loop
+  select id into keep from public.partner_units where workspace_id=g.workspace_id and destination_id=g.destination_id and kind='villa' and label=g.label and floor=g.floor and (building='' or upper(building) ~ '^B([1-9]|10)$') order by (building='') desc,(x is not null and y is not null) desc,id limit 1;
+  select x,y into marker from public.partner_units where workspace_id=g.workspace_id and destination_id=g.destination_id and kind='villa' and label=g.label and floor=g.floor and (building='' or upper(building) ~ '^B([1-9]|10)$') and x is not null and y is not null order by (id=keep) desc,id limit 1;
+  update public.partner_fractions f set unit_id=keep from public.partner_units u where f.unit_id=u.id and f.workspace_id=u.workspace_id and u.workspace_id=g.workspace_id and u.destination_id=g.destination_id and u.kind='villa' and u.label=g.label and u.floor=g.floor and u.id<>keep and (u.building='' or upper(u.building) ~ '^B([1-9]|10)$');
+  delete from public.partner_units u where u.workspace_id=g.workspace_id and u.destination_id=g.destination_id and u.kind='villa' and u.label=g.label and u.floor=g.floor and u.id<>keep and (u.building='' or upper(u.building) ~ '^B([1-9]|10)$');
+  update public.partner_units set building='',x=coalesce(x,marker.x),y=coalesce(y,marker.y) where id=keep;
+ end loop;
+ select count(*) into n_after from public.partner_fractions;
+ if n_after<>n_before then raise exception 'No se conservó el total de fracciones';end if;
+end $merge$;
+do $$ begin if not exists(select 1 from pg_constraint where conrelid='public.partner_units'::regclass and conname='partner_villa_no_registration_block') then alter table public.partner_units add constraint partner_villa_no_registration_block check(kind<>'villa' or upper(btrim(building)) !~ '^B([1-9]|10)$');end if;end $$;
+create or replace function public.import_partner_registry(p_workspace uuid,p_rows jsonb)
+returns jsonb language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare r jsonb; person uuid; dest uuid; unit uuid; prior uuid; prior_owner uuid; existing_count int; pcount int:=0; dcount int:=0; ucount int:=0; fcount int:=0; skipped int:=0; ccount int:=0; note text; nm text; em text; bd date; nkey text; unit_kind text;
+begin
+ if auth.uid() is null or not (private.has_workspace_permission(p_workspace,'view_partners') and private.has_workspace_permission(p_workspace,'create_partners') and private.has_workspace_permission(p_workspace,'manage_partner_inventory') and private.has_workspace_permission(p_workspace,'add_partner_comments')) then raise exception 'No autorizado para importar socios' using errcode='42501';end if;
+ if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 2500 or octet_length(p_rows::text)>2500000 then raise exception 'Archivo de importación inválido';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text,173042));
+ for r in select value from jsonb_array_elements(p_rows) loop
+  if coalesce(r->>'kind','')='villa' and upper(btrim(coalesce(r->>'building',''))) ~ '^B([1-9]|10)$' then
+    r:=r||jsonb_build_object('registration_block',coalesce(nullif(r->>'registration_block',''),upper(btrim(r->>'building'))),'building','');
+  end if;
+  if coalesce(r->>'registration_block','')<>'' and upper(btrim(r->>'registration_block')) !~ '^B([1-9]|10)$' then raise exception 'Bloque de registro inválido';end if;
+  if coalesce(r->>'kind','')='villa' and btrim(coalesce(r->>'label','')) ~* '^(villa[[:space:]]+)?[0-9]{1,8}$' then r:=r||jsonb_build_object('label',(regexp_replace(btrim(r->>'label'),'[^0-9]','','g')::integer)::text); end if;
+  if (nullif(r->>'destination','') is not null or nullif(r->>'label','') is not null or nullif(r->>'week','') is not null) and (nullif(r->>'destination','') is null or nullif(r->>'label','') is null or nullif(r->>'week','') is null or coalesce(r->>'kind','') not in ('villa','suite')) then raise exception 'Fracción incompleta: destino, tipo, unidad y semana son obligatorios';end if;
+  nm:=btrim(coalesce(r->>'full_name',''));em:=lower(btrim(coalesce(r->>'email','')));bd:=nullif(r->>'birth_date','')::date;
+  nkey:=lower(regexp_replace(translate(nm,'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'));
+  if nm='' or length(nm)>250 then raise exception 'Nombre inválido en la importación';end if;
+  select count(*) into existing_count from public.partner_people x where x.workspace_id=p_workspace and lower(regexp_replace(translate(btrim(x.full_name),'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'))=nkey;
+  if existing_count>1 then raise exception 'Hay socios homónimos existentes; revisa el catálogo antes de importar';end if;
+  person:=null;
+  select x.id into person from public.partner_people x where x.workspace_id=p_workspace and lower(regexp_replace(translate(btrim(x.full_name),'ÁÉÍÓÚÜÑáéíóúüñ','AEIOUUNaeiouun'),'\s+',' ','g'))=nkey limit 1;
+  if person is not null and exists(select 1 from public.partner_people x where x.id=person and x.birth_date is not null and bd is not null and x.birth_date<>bd) then raise exception 'Existe un homónimo con fecha de nacimiento diferente';end if;
+  if person is not null and exists(select 1 from public.partner_people x where x.id=person and ((nullif(btrim(x.email),'') is not null and em<>'' and lower(btrim(x.email))<>em and (x.birth_date is null or bd is null)) or (x.registration_block<>'' and coalesce(r->>'registration_block','')<>'' and x.registration_block<>upper(btrim(r->>'registration_block'))) or (x.adara_reference<>'' and coalesce(r->>'adara_reference','')<>'' and lower(btrim(x.adara_reference))<>lower(btrim(r->>'adara_reference'))))) then raise exception 'Datos de identidad o bloque contradictorios; revisa el socio';end if;
+  if coalesce(r->>'adara_reference','')<>'' and exists(select 1 from public.partner_people x where x.workspace_id=p_workspace and lower(btrim(x.adara_reference))=lower(btrim(r->>'adara_reference')) and x.id is distinct from person) then raise exception 'Referencia ADARA vinculada a otro socio';end if;
+  if person is not null and private.has_workspace_permission(p_workspace,'edit_partners') then
+    update public.partner_people set registration_block=case when registration_block='' then upper(btrim(coalesce(r->>'registration_block',''))) else registration_block end, adara_reference=case when adara_reference='' then btrim(coalesce(r->>'adara_reference','')) else adara_reference end where id=person and workspace_id=p_workspace and ((registration_block='' and coalesce(r->>'registration_block','')<>'') or (adara_reference='' and coalesce(r->>'adara_reference','')<>''));
+  end if;
+  if person is null then
+    insert into public.partner_people(workspace_id,full_name,country,state,birth_date,email,dial_code,phone,marital_status,credential_status,municipality,city,location_notes,registration_block,adara_reference)
+    values(p_workspace,nm,coalesce(r->>'country',''),coalesce(r->>'state',''),bd,em,coalesce(r->>'dial_code','+52'),coalesce(r->>'phone',''),coalesce(r->>'marital_status',''),'Pendiente',coalesce(r->>'municipality',''),coalesce(r->>'city',''),coalesce(r->>'location_notes',''),upper(btrim(coalesce(r->>'registration_block',''))),btrim(coalesce(r->>'adara_reference',''))) returning id into person;
+    pcount:=pcount+1;
+  end if;
+  if nullif(r->>'destination','') is not null and nullif(r->>'label','') is not null and nullif(r->>'week','') is not null then
+    unit_kind:=r->>'kind';
+    if unit_kind not in ('villa','suite') then raise exception 'Tipo de unidad inválido';end if;
+    dest:=null;
+    select id into dest from public.partner_destinations where workspace_id=p_workspace and name=r->>'destination';
+    if dest is null then insert into public.partner_destinations(workspace_id,name) values(p_workspace,r->>'destination') returning id into dest;dcount:=dcount+1;end if;
+    unit:=null;
+    select id into unit from public.partner_units where workspace_id=p_workspace and destination_id=dest and kind=unit_kind and building=coalesce(r->>'building','') and floor=coalesce(r->>'floor','') and label=r->>'label';
+    if unit is null then insert into public.partner_units(workspace_id,destination_id,kind,building,floor,label,unit_type) values(p_workspace,dest,unit_kind,coalesce(r->>'building',''),coalesce(r->>'floor',''),r->>'label',coalesce(r->>'unit_type','')) returning id into unit;ucount:=ucount+1;end if;
+    prior:=null;prior_owner:=null;
+    select id,person_id into prior,prior_owner from public.partner_fractions where workspace_id=p_workspace and unit_id=unit and week=(r->>'week')::smallint and collection_status<>'Cancelado';
+    if prior is null and coalesce(r->>'collection_status','')='Cancelado' then select id,person_id into prior,prior_owner from public.partner_fractions where workspace_id=p_workspace and unit_id=unit and week=(r->>'week')::smallint and person_id=person and collection_status='Cancelado' order by id limit 1;end if;
+    if prior is not null then
+      if prior_owner<>person then raise exception 'Una fracción tiene otro propietario; no se modificó ningún registro';end if;
+      skipped:=skipped+1;
+    else
+      insert into public.partner_fractions(workspace_id,person_id,unit_id,week,collection_status,settlement_date,document_status) values(p_workspace,person,unit,(r->>'week')::smallint,coalesce(r->>'collection_status','Pendiente'),nullif(r->>'settlement_date','')::date,coalesce(r->>'document_status','Pendiente'));fcount:=fcount+1;
+    end if;
+  end if;
+  note:=nullif(btrim(coalesce(r->>'note','')),'');
+  if note is not null and not exists(select 1 from public.partner_comments where workspace_id=p_workspace and person_id=person and body=note) then
+    insert into public.partner_comments(workspace_id,person_id,body) values(p_workspace,person,note);ccount:=ccount+1;
+  end if;
+ end loop;
+ return jsonb_build_object('people',pcount,'destinations',dcount,'units',ucount,'fractions',fcount,'existing_fractions',skipped,'comments',ccount);
+end $$;
+revoke all on function public.import_partner_registry(uuid,jsonb) from public,anon;
+grant execute on function public.import_partner_registry(uuid,jsonb) to authenticated;
+
+notify pgrst,'reload schema';
+commit;
