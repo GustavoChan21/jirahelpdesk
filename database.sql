@@ -18091,3 +18091,128 @@ revoke all on function private.requeue_helpdesk_reclassified_support() from publ
 drop trigger if exists trg_79_helpdesk_requeue_reclassified_support on public.helpdesk_tickets;
 create trigger trg_79_helpdesk_requeue_reclassified_support after update of category on public.helpdesk_tickets for each row execute function private.requeue_helpdesk_reclassified_support();
 notify pgrst,'reload schema';
+-- v17.30.41 — vacation controls + partner registry (consolidated migrations)
+begin;
+drop policy if exists vacation_requests_delete on public.vacation_requests;
+create policy vacation_requests_delete on public.vacation_requests for delete to authenticated using (
+ (status='pending' and ((user_id=auth.uid() and private.is_workspace_member(workspace_id)) or private.has_workspace_permission(workspace_id,'manage_vacations')))
+ or (status='approved' and private.has_workspace_permission(workspace_id,'manage_vacations') and private.has_workspace_permission(workspace_id,'delete_approved_vacations'))
+);
+create or replace function private.guard_vacation_immutable()
+returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if row(new.id,new.workspace_id,new.user_id) is distinct from row(old.id,old.workspace_id,old.user_id) then raise exception 'No se puede cambiar la identidad de la solicitud';end if;
+ if old.status<>'pending' and row(new.start_date,new.end_date,new.return_date,new.date_blocks,new.vacation_type_id,new.half_day_period,new.reason,new.status) is distinct from row(old.start_date,old.end_date,old.return_date,old.date_blocks,old.vacation_type_id,old.half_day_period,old.reason,old.status) then raise exception 'Solo se pueden editar solicitudes pendientes';end if;
+ return new;
+end $$;
+revoke all on function private.guard_vacation_immutable() from public,anon,authenticated;
+drop trigger if exists trg_00_vacation_immutable on public.vacation_requests;
+create trigger trg_00_vacation_immutable before update on public.vacation_requests for each row execute function private.guard_vacation_immutable();
+create table if not exists public.partner_people(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ full_name text not null check(length(btrim(full_name)) between 1 and 250),country text not null default 'México',state text not null default '',birth_date date,
+ email text not null default '',dial_code text not null default '+52' check(dial_code ~ '^\+[1-9][0-9]{0,3}$'),
+ phone text not null default '' check(phone='' or (phone ~ '^[0-9]{4,14}$' and (dial_code not in ('+52','+1') or length(phone)=10) and length(phone)+length(dial_code)-1<=15)),
+ marital_status text not null default '',credential_status text not null default 'Pendiente' check(credential_status in ('Pendiente','Configurada','Corregida','No aplica')),
+ created_at timestamptz not null default now(),unique(workspace_id,id)
+);
+create table if not exists public.partner_destinations(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ name text not null check(length(btrim(name)) between 1 and 150),
+ plan_image text check(plan_image is null or (length(plan_image)<=1500000 and plan_image ~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')),
+ unique(workspace_id,id),unique(workspace_id,name)
+);
+create table if not exists public.partner_units(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ destination_id uuid not null,kind text not null check(kind in ('villa','suite','amenity')),building text not null default '',floor text not null default '',label text not null check(length(btrim(label)) between 1 and 100),
+ unit_type text not null default '',x numeric check(x between 0 and 100),y numeric check(y between 0 and 100),
+ unique(workspace_id,id),unique(workspace_id,destination_id,kind,building,floor,label),
+ foreign key(workspace_id,destination_id) references public.partner_destinations(workspace_id,id) on delete restrict
+);
+create table if not exists public.partner_fractions(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ person_id uuid not null,unit_id uuid not null,week smallint not null check(week between 1 and 52),
+ collection_status text not null default 'Pendiente' check(collection_status in ('Pendiente','En proceso','Liquidado','Vencido','Cancelado')),
+ settlement_date date,document_status text not null default 'Pendiente' check(document_status in ('Pendiente','Incompleto','En revisión','Completo')),
+ created_at timestamptz not null default now(),unique(workspace_id,id),
+ foreign key(workspace_id,person_id) references public.partner_people(workspace_id,id) on delete restrict,
+ foreign key(workspace_id,unit_id) references public.partner_units(workspace_id,id) on delete restrict
+);
+create unique index if not exists partner_fraction_one_owner on public.partner_fractions(workspace_id,unit_id,week) where collection_status<>'Cancelado';
+create table if not exists public.partner_comments(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ person_id uuid not null,author_id uuid not null default auth.uid(),author_name text not null default '',body text not null check(length(btrim(body)) between 1 and 8000),
+ created_at timestamptz not null default now(),foreign key(workspace_id,person_id) references public.partner_people(workspace_id,id) on delete restrict
+);
+alter table public.partner_comments drop constraint if exists partner_comments_workspace_id_person_id_fkey;
+alter table public.partner_comments add constraint partner_comments_workspace_id_person_id_fkey foreign key(workspace_id,person_id) references public.partner_people(workspace_id,id) on delete restrict;
+alter table public.partner_units drop constraint if exists partner_units_suite_location;
+alter table public.partner_units add constraint partner_units_suite_location check(kind<>'suite' or (length(btrim(building))>0 and length(btrim(floor))>0));
+alter table public.partner_units drop constraint if exists partner_units_marker_pair;
+alter table public.partner_units add constraint partner_units_marker_pair check((x is null)=(y is null));
+alter table public.partner_fractions drop constraint if exists partner_fractions_liquidation_date;
+alter table public.partner_fractions add constraint partner_fractions_liquidation_date check(collection_status<>'Liquidado' or settlement_date is not null);
+create index if not exists partner_comments_person_time on public.partner_comments(workspace_id,person_id,created_at desc);
+create index if not exists partner_fractions_person on public.partner_fractions(workspace_id,person_id);
+create or replace function private.guard_partner_fraction()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if not exists(select 1 from public.partner_units where workspace_id=new.workspace_id and id=new.unit_id and kind in ('villa','suite')) then raise exception 'Selecciona una villa o suite; las amenidades no tienen fracciones';end if;
+ return new;
+end $$;
+revoke all on function private.guard_partner_fraction() from public,anon,authenticated;
+drop trigger if exists trg_guard_partner_fraction on public.partner_fractions;
+create trigger trg_guard_partner_fraction before insert or update on public.partner_fractions for each row execute function private.guard_partner_fraction();
+create or replace function private.guard_partner_unit()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if new.kind='amenity' and old.kind<>'amenity' and exists(select 1 from public.partner_fractions where workspace_id=old.workspace_id and unit_id=old.id) then raise exception 'La unidad tiene fracciones registradas';end if;
+ return new;
+end $$;
+revoke all on function private.guard_partner_unit() from public,anon,authenticated;
+drop trigger if exists trg_guard_partner_unit on public.partner_units;
+create trigger trg_guard_partner_unit before update on public.partner_units for each row execute function private.guard_partner_unit();
+create or replace function private.stamp_partner_comment()
+returns trigger language plpgsql security definer set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if auth.uid() is null then raise exception 'Sesión requerida';end if;
+ new.author_id:=auth.uid();new.created_at:=now();
+ select coalesce(nullif(full_name,''),'Colaborador') into new.author_name from public.profiles where id=auth.uid();
+ new.author_name:=coalesce(new.author_name,'Colaborador');return new;
+end $$;
+revoke all on function private.stamp_partner_comment() from public,anon,authenticated;
+drop trigger if exists trg_stamp_partner_comment on public.partner_comments;
+create trigger trg_stamp_partner_comment before insert on public.partner_comments for each row execute function private.stamp_partner_comment();
+do $policies$
+declare t text; ins text; upd text; del text;
+begin
+ foreach t in array array['partner_people','partner_destinations','partner_units','partner_fractions','partner_comments'] loop
+   execute format('alter table public.%I enable row level security',t);
+   execute format('revoke all on public.%I from anon,public,authenticated',t);
+   execute format('grant select,insert,delete on public.%I to authenticated',t);
+   if t<>'partner_comments' then execute format('grant update on public.%I to authenticated',t);end if;
+   execute format('drop policy if exists partner_read on public.%I',t);
+   execute format('drop policy if exists partner_insert on public.%I',t);
+   execute format('drop policy if exists partner_update on public.%I',t);
+   execute format('drop policy if exists partner_delete on public.%I',t);
+   execute format('create policy partner_read on public.%I for select to authenticated using (private.has_workspace_permission(workspace_id,''view_partners''))',t);
+   ins:=case when t='partner_comments' then 'add_partner_comments' when t in ('partner_destinations','partner_units') then 'manage_partner_inventory' else 'create_partners' end;
+   upd:=case when t in ('partner_destinations','partner_units') then 'manage_partner_inventory' else 'edit_partners' end;
+   del:=case when t='partner_comments' then 'delete_partner_comments' when t in ('partner_destinations','partner_units') then 'manage_partner_inventory' else 'delete_partners' end;
+   execute format('create policy partner_insert on public.%I for insert to authenticated with check (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,%L))',t,ins);
+   if t<>'partner_comments' then execute format('create policy partner_update on public.%I for update to authenticated using (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,%L)) with check (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,%L))',t,upd,upd);end if;
+   execute format('create policy partner_delete on public.%I for delete to authenticated using (private.has_workspace_permission(workspace_id,''view_partners'') and private.has_workspace_permission(workspace_id,%L))',t,del);
+ end loop;
+end $policies$;
+create or replace function private.guard_partner_identity()
+returns trigger language plpgsql security invoker set search_path=pg_catalog,pg_temp as $$
+begin
+ if new.workspace_id is distinct from old.workspace_id or new.id is distinct from old.id then raise exception 'No se puede cambiar el espacio de trabajo o identificador';end if;return new;
+end $$;
+revoke all on function private.guard_partner_identity() from public,anon,authenticated;
+do $$ declare t text;begin foreach t in array array['partner_people','partner_destinations','partner_units','partner_fractions'] loop
+ execute format('drop trigger if exists trg_partner_identity on public.%I',t);
+ execute format('create trigger trg_partner_identity before update on public.%I for each row execute function private.guard_partner_identity()',t);
+end loop;end $$;
+notify pgrst,'reload schema';
+commit;

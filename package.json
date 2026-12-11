@@ -1,8 +1,8 @@
 {
   "name": "jira-interno-trobbu-github-pages",
   "private": true,
-  "version": "17.30.40",
-  "description": "Jira Interno TROBBU v17.30.40 — reclasificación bidireccional de solicitudes pendientes en Helpdesk.",
+  "version": "17.30.41",
+  "description": "Jira Interno TROBBU v17.30.41 — gestión de vacaciones y módulo Socios.",
   "scripts": {
     "serve": "python3 -m http.server 8080"
   },

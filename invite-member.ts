@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PROD_APP_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"] as const;
 
 function safeRedirect(value:unknown){
   try{
@@ -44,7 +44,7 @@ function memberPermission(member:any, role:any, permission:string){
   const base=role?.base_role||member?.role||"consulta";
   const defaults:any={
     superadmin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),
-    admin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),
+    admin:Object.fromEntries(PERMISSIONS.map(k=>[k,!["delete_approved_vacations", "view_partners", "create_partners", "edit_partners", "delete_partners", "manage_partner_inventory", "add_partner_comments", "delete_partner_comments"].includes(k)])),
     pm:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,delete_tickets:true,manage_sprints:true,qa_review:true,manage_helpdesk:true,view_knowledge:true,create_knowledge:true,edit_knowledge:true,delete_knowledge:false,view_vacations:true,request_vacations:true,view_vacation_projection:true,manage_vacations:true,manage_ticket_fields:true},
     dev:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,view_knowledge:true,view_vacations:true,request_vacations:true},
     qa:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,qa_review:true,view_knowledge:true,view_vacations:true,request_vacations:true},
@@ -101,7 +101,7 @@ Deno.serve(async(req:Request)=>{
       return new Response(JSON.stringify({error:"Solo un Superadmin puede otorgar Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
-    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge"].includes(k))):rawPermissions;
+    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"].includes(k))):rawPermissions;
     const roleDefaults:Record<string,boolean>={};
     for(const key of PERMISSIONS)roleDefaults[key]=memberPermission({role:role.base_role,permissions:{}},role,key);
     const effective={...roleDefaults,...overrides};
