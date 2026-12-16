@@ -18383,3 +18383,215 @@ grant execute on function public.import_partner_registry(uuid,jsonb) to authenti
 
 notify pgrst,'reload schema';
 commit;
+
+
+-- v17.30.44: commercial expedients and physical typologies.
+-- Both migrations already applied in production. For an installation still on v17.30.43 only.
+begin;
+alter table public.partner_units add column if not exists construction_type text not null default '' check(length(construction_type)<=120),add column if not exists floor_count integer check(floor_count between 1 and 100),add column if not exists surface_m2 numeric check(surface_m2>=0);
+create table public.partner_expedients(
+ id uuid primary key default gen_random_uuid(),workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ folio text not null check(folio=btrim(folio) and length(folio) between 1 and 100),
+ project_name text not null check(length(btrim(project_name)) between 1 and 250),
+ phase text not null default '',stage text not null default '',source_unit text not null default '',
+ kind text not null default 'unknown' check(kind in ('villa','suite','unknown')),
+ building text not null default '',floor text not null default '',unit_label text not null default '',construction_type text not null default '',
+ week smallint check(week between 1 and 52),customer_name text not null check(length(btrim(customer_name)) between 1 and 500),customer_email text not null default '',advisor_name text not null default '',
+ status text not null check(status in ('Liquidado','Cobranza','APORTACION POR DEFINIR','Reservado','Accionista','Stand by','Cobranza COA COA','Rescindido')),
+ payment_method text not null default '',plan text not null default '',cost numeric,balance numeric,paid numeric,crm_date date,
+ source_fields jsonb not null default '{}'::jsonb check(jsonb_typeof(source_fields)='object' and octet_length(source_fields::text)<=100000),
+ fraction_id uuid,created_at timestamptz not null default now(),
+ unique(workspace_id,folio),foreign key(workspace_id,fraction_id) references public.partner_fractions(workspace_id,id) on delete restrict
+);
+create index partner_expedients_project_status on public.partner_expedients(workspace_id,project_name,status);
+create unique index partner_expedients_fraction_link on public.partner_expedients(workspace_id,fraction_id) where fraction_id is not null;
+alter table public.partner_expedients enable row level security;
+revoke all on public.partner_expedients from public,anon,authenticated;
+grant select,insert,update,delete on public.partner_expedients to authenticated;
+create policy partner_expedients_read on public.partner_expedients for select to authenticated using (private.has_workspace_permission(workspace_id,'view_partners'));
+create policy partner_expedients_create on public.partner_expedients for insert to authenticated with check (private.has_workspace_permission(workspace_id,'view_partners') and private.has_workspace_permission(workspace_id,'create_partners'));
+create policy partner_expedients_edit on public.partner_expedients for update to authenticated using (private.has_workspace_permission(workspace_id,'view_partners') and private.has_workspace_permission(workspace_id,'edit_partners')) with check (private.has_workspace_permission(workspace_id,'view_partners') and private.has_workspace_permission(workspace_id,'edit_partners'));
+create policy partner_expedients_delete on public.partner_expedients for delete to authenticated using (private.has_workspace_permission(workspace_id,'view_partners') and private.has_workspace_permission(workspace_id,'delete_partners'));
+create trigger trg_partner_identity before update on public.partner_expedients for each row execute function private.guard_partner_identity();
+create or replace function private.guard_partner_expedient_link() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if new.fraction_id is not null and not exists(select 1 from public.partner_fractions f join public.partner_units u on u.id=f.unit_id and u.workspace_id=f.workspace_id where f.id=new.fraction_id and f.workspace_id=new.workspace_id and f.week=new.week and (new.kind='unknown' or u.kind=new.kind)) then raise exception 'La fracción vinculada debe coincidir con la semana y tipo del expediente';end if;
+ return new;
+end $$;
+revoke all on function private.guard_partner_expedient_link() from public,anon,authenticated;
+create trigger trg_partner_expedient_link before insert or update on public.partner_expedients for each row execute function private.guard_partner_expedient_link();
+create or replace function public.import_partner_expedients(p_workspace uuid,p_rows jsonb) returns jsonb language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.partner_expedients%rowtype; v jsonb; added int:=0; skipped int:=0; existing jsonb;
+begin
+ if auth.uid() is null or not (private.has_workspace_permission(p_workspace,'view_partners') and private.has_workspace_permission(p_workspace,'create_partners')) then raise exception 'No autorizado para importar expedientes' using errcode='42501';end if;
+ if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 2500 or octet_length(p_rows::text)>16000000 then raise exception 'Lote inválido (máximo 2500 expedientes)';end if;
+ if (select count(distinct btrim(x->>'folio')) from jsonb_array_elements(p_rows) x)<>jsonb_array_length(p_rows) then raise exception 'Folios repetidos o vacíos en el archivo';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text,173044));
+ for v in select value from jsonb_array_elements(p_rows) loop
+  r:=jsonb_populate_record(null::public.partner_expedients,v);
+  select source_fields into existing from public.partner_expedients where workspace_id=p_workspace and folio=r.folio;
+  if found then
+   if existing is distinct from r.source_fields then raise exception 'El folio % tiene otra versión. Revisa el expediente; no se importó el lote.',r.folio;end if;
+   skipped:=skipped+1;
+  else
+   insert into public.partner_expedients(workspace_id,folio,project_name,phase,stage,source_unit,kind,building,floor,unit_label,construction_type,week,customer_name,customer_email,advisor_name,status,payment_method,plan,cost,balance,paid,crm_date,source_fields)
+   values(p_workspace,r.folio,r.project_name,r.phase,r.stage,r.source_unit,r.kind,r.building,r.floor,r.unit_label,r.construction_type,r.week,r.customer_name,r.customer_email,r.advisor_name,r.status,r.payment_method,r.plan,r.cost,r.balance,r.paid,r.crm_date,r.source_fields);
+   added:=added+1;
+  end if;
+ end loop;
+ return jsonb_build_object('created',added,'existing',skipped);
+end $$;
+revoke all on function public.import_partner_expedients(uuid,jsonb) from public,anon;
+grant execute on function public.import_partner_expedients(uuid,jsonb) to authenticated;
+alter table public.partner_expedients add column destination_id uuid;
+alter table public.partner_expedients add constraint partner_expedients_destination_fk foreign key(workspace_id,destination_id) references public.partner_destinations(workspace_id,id) on delete restrict;
+create unique index partner_villa_physical_unique on public.partner_units(workspace_id,destination_id,lower(btrim(label))) where kind='villa';
+create or replace function private.guard_partner_expedient_link() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if new.fraction_id is not null and (new.destination_id is null or not exists(select 1 from public.partner_fractions f join public.partner_units u on u.id=f.unit_id and u.workspace_id=f.workspace_id where f.id=new.fraction_id and f.workspace_id=new.workspace_id and f.week=new.week and u.destination_id=new.destination_id and (new.kind='unknown' or u.kind=new.kind))) then raise exception 'Selecciona el proyecto y una fracción de la misma semana y tipo';end if;
+ return new;
+end $$;
+revoke all on function private.guard_partner_expedient_link() from public,anon,authenticated;
+notify pgrst,'reload schema';
+commit;
+
+
+
+-- TROBBU AI v17.30.45 upgrade
+-- TROBBU AI: private chat, safe article retrieval, persistent Slack inbox.
+create table if not exists public.ai_chat_turns(
+ id uuid primary key,workspace_id uuid not null references public.workspaces(id) on delete cascade,user_id uuid not null,
+ conversation_id uuid not null,question text not null check(length(question) between 1 and 3000),
+ answer text, cacheable boolean not null default false, sources jsonb not null default '[]',source_hash text,model text,origin text,
+ status text not null default 'processing' check(status in ('processing','completed','failed')),
+ attempt_id uuid not null default gen_random_uuid(),lease_until timestamptz not null default now()+interval '90 seconds',
+ error text,created_at timestamptz not null default now(),finished_at timestamptz
+);
+create index if not exists ai_chat_turns_owner on public.ai_chat_turns(workspace_id,user_id,conversation_id,created_at);
+create index if not exists ai_chat_turns_cache on public.ai_chat_turns(workspace_id,user_id,source_hash,created_at desc) where status='completed';
+alter table public.ai_chat_turns enable row level security;
+revoke all on public.ai_chat_turns from public,anon,authenticated;
+grant select,delete on public.ai_chat_turns to authenticated;
+grant all on public.ai_chat_turns to service_role;
+create policy ai_chat_own_read on public.ai_chat_turns for select to authenticated using(user_id=auth.uid() and private.is_workspace_member(workspace_id) and not exists(select 1 from jsonb_array_elements(sources) x where not exists(select 1 from public.knowledge_articles a where a.id=(x->>'article_id')::uuid and a.workspace_id=ai_chat_turns.workspace_id and a.status='published' and private.knowledge_audience_v27(a.workspace_id,a.access_rules))));
+create policy ai_chat_own_delete on public.ai_chat_turns for delete to authenticated using(user_id=auth.uid() and private.is_workspace_member(workspace_id) and status<>'processing');
+-- Service-only function; no public access to the service-role read path.
+create or replace function public.ai_chat_context(p_workspace uuid,p_user uuid) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare v jsonb; h text; n int;
+begin
+ if not exists(select 1 from public.workspace_members m where m.workspace_id=p_workspace and m.user_id=p_user and m.active) then raise exception 'Miembro activo requerido' using errcode='42501';end if;
+ with allowed as (
+ select a.id article_id,v.id version_id,v.version_number,v.title,v.summary,v.content,v.published_at,v.updated_at,a.access_rules,
+ md5(coalesce(v.content,'')||coalesce(v.content_blocks::text,'')||coalesce(v.title,'')||coalesce(v.summary,'')) content_hash
+ from public.knowledge_articles a join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=a.workspace_id
+ join public.workspace_members m on m.workspace_id=a.workspace_id and m.user_id=p_user and m.active
+ where a.workspace_id=p_workspace and a.status='published' and v.status='published'
+ and private.member_has_permission(p_workspace,p_user,'view_knowledge')
+ and (a.access_rules->>'mode'='workspace' or (a.access_rules->>'mode'='restricted' and ((a.access_rules->'users') ? m.user_id::text or (a.access_rules->'positions') ? m.job_title_id::text or (a.access_rules->'roles') ? m.role_id::text)))
+ ) select coalesce(jsonb_agg(jsonb_build_object('article_id',article_id,'version_id',version_id,'version',version_number,'title',title,'summary',summary,'content',left(coalesce(content,''),24000),'published_at',published_at) order by article_id),'[]'::jsonb),md5(coalesce(string_agg(article_id::text||version_id::text||content_hash||access_rules::text||coalesce(updated_at::text,''),'|' order by article_id),'')),count(*) into v,h,n from allowed;
+ if n>250 then raise exception 'El catálogo requiere indexación paginada; límite inicial de 250 artículos autorizados';end if;
+ return jsonb_build_object('sources',v,'hash',h);
+end $$;
+revoke all on function public.ai_chat_context(uuid,uuid) from public,anon,authenticated;
+grant execute on function public.ai_chat_context(uuid,uuid) to service_role;
+create or replace function public.ai_chat_begin(p_workspace uuid,p_user uuid,p_conversation uuid,p_id uuid,p_question text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.ai_chat_turns%rowtype;
+begin
+ if not exists(select 1 from public.workspace_members m where m.workspace_id=p_workspace and m.user_id=p_user and m.active) then raise exception 'Miembro activo requerido' using errcode='42501';end if;
+ if p_question is null or length(btrim(p_question)) not between 1 and 3000 then raise exception 'Pregunta inválida';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||p_user::text||p_conversation::text,173045));
+ select * into r from public.ai_chat_turns where id=p_id;
+ if found then
+  if row(r.workspace_id,r.user_id,r.conversation_id,r.question) is distinct from row(p_workspace,p_user,p_conversation,p_question) then raise exception 'Identificador de solicitud ya utilizado';end if;
+  if r.status='completed' then return jsonb_build_object('state','completed','row',to_jsonb(r));end if;
+  if r.status='processing' and r.lease_until>now() then return jsonb_build_object('state','busy');end if;
+ end if;
+ if exists(select 1 from public.ai_chat_turns where workspace_id=p_workspace and user_id=p_user and conversation_id=p_conversation and id<>p_id and status='processing' and lease_until>now()) then return jsonb_build_object('state','busy');end if;
+ if (select count(*) from public.ai_chat_turns where workspace_id=p_workspace and user_id=p_user and created_at>now()-interval '1 minute')>=8 and r.id is null then raise exception 'Límite de solicitudes por usuario; intenta en un minuto';end if;
+ insert into public.ai_chat_turns(id,workspace_id,user_id,conversation_id,question) values(p_id,p_workspace,p_user,p_conversation,p_question)
+ on conflict(id) do update set status='processing',attempt_id=gen_random_uuid(),lease_until=now()+interval '90 seconds',error=null returning * into r;
+ return jsonb_build_object('state','claimed','attempt_id',r.attempt_id);
+end $$;
+revoke all on function public.ai_chat_begin(uuid,uuid,uuid,uuid,text) from public,anon,authenticated;
+grant execute on function public.ai_chat_begin(uuid,uuid,uuid,uuid,text) to service_role;
+create table if not exists public.ai_chat_slack_links(
+ workspace_id uuid not null references public.workspaces(id) on delete cascade,user_id uuid not null,team_id text not null,slack_user text not null,conversation_id uuid not null default gen_random_uuid(),created_at timestamptz not null default now(),primary key(team_id,slack_user),unique(workspace_id,user_id,team_id)
+);
+create table if not exists public.ai_chat_slack_codes(hash text primary key,workspace_id uuid not null references public.workspaces(id) on delete cascade,user_id uuid not null,team_id text not null,expires_at timestamptz not null,used_at timestamptz);
+create table if not exists public.ai_chat_slack_jobs(event_id text primary key,team_id text not null,slack_user text not null,channel_id text not null,message_ts text not null,thread_ts text not null,question text not null check(length(question)<=3000),request_id uuid not null default gen_random_uuid(),status text not null default 'pending' check(status in ('pending','processing','delivered','failed')),attempts int not null default 0,lease_until timestamptz,next_attempt timestamptz not null default now(),reply_text text,reply_hash text,workspace_id uuid,user_id uuid,created_at timestamptz not null default now(),error text);
+create index if not exists ai_chat_slack_jobs_due on public.ai_chat_slack_jobs(status,next_attempt,created_at);
+do $$ declare t text;begin foreach t in array array['ai_chat_slack_links','ai_chat_slack_codes','ai_chat_slack_jobs'] loop execute format('alter table public.%I enable row level security',t);execute format('revoke all on public.%I from public,anon,authenticated',t);execute format('grant all on public.%I to service_role',t);end loop;end $$;
+create or replace function public.ai_chat_link_slack(p_hash text,p_team text,p_slack_user text) returns boolean
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare c public.ai_chat_slack_codes%rowtype;
+begin
+ select * into c from public.ai_chat_slack_codes where hash=p_hash and team_id=p_team and expires_at>now() for update;
+ if not found or not exists(select 1 from public.workspace_members m where m.workspace_id=c.workspace_id and m.user_id=c.user_id and m.active) then return false;end if;
+ if c.used_at is not null then return exists(select 1 from public.ai_chat_slack_links l where l.team_id=p_team and l.slack_user=p_slack_user and l.workspace_id=c.workspace_id and l.user_id=c.user_id);end if;
+ if exists(select 1 from public.ai_chat_slack_links l where l.team_id=p_team and l.slack_user=p_slack_user and (l.workspace_id<>c.workspace_id or l.user_id<>c.user_id)) then return false;end if;
+ if exists(select 1 from public.ai_chat_slack_links l where l.team_id=p_team and l.workspace_id=c.workspace_id and l.user_id=c.user_id and l.slack_user<>p_slack_user) then return false;end if;
+ insert into public.ai_chat_slack_links(workspace_id,user_id,team_id,slack_user) values(c.workspace_id,c.user_id,p_team,p_slack_user) on conflict(team_id,slack_user) do nothing;
+ update public.ai_chat_slack_codes set used_at=now() where hash=p_hash;return true;
+end $$;
+revoke all on function public.ai_chat_link_slack(text,text,text) from public,anon,authenticated;
+grant execute on function public.ai_chat_link_slack(text,text,text) to service_role;
+create or replace function public.ai_chat_claim_slack() returns setof public.ai_chat_slack_jobs
+language sql security invoker set search_path=pg_catalog,public,pg_temp as $$
+ update public.ai_chat_slack_jobs j set status='processing',attempts=j.attempts+1,lease_until=now()+interval '120 seconds' where j.event_id=(select x.event_id from public.ai_chat_slack_jobs x where x.attempts<5 and ((x.status='pending' and x.next_attempt<=now()) or (x.status='processing' and x.lease_until<now())) and not exists(select 1 from public.ai_chat_slack_jobs y where y.team_id=x.team_id and y.slack_user=x.slack_user and (y.created_at,y.event_id)<(x.created_at,x.event_id) and y.status in ('pending','processing') and y.attempts<5) order by x.created_at,x.event_id for update skip locked limit 1) returning j.*;
+$$;
+revoke all on function public.ai_chat_claim_slack() from public,anon,authenticated;
+grant execute on function public.ai_chat_claim_slack() to service_role;
+-- Worker authorization is generated internally; no manually managed worker key.
+create table if not exists private.ai_chat_worker_config(singleton boolean primary key default true check(singleton),token text not null);
+insert into private.ai_chat_worker_config(singleton,token) values(true,gen_random_uuid()::text||gen_random_uuid()::text) on conflict do nothing;
+revoke all on private.ai_chat_worker_config from public,anon,authenticated,service_role;
+create or replace function public.ai_chat_verify_worker(p_token text) returns boolean language sql stable security definer set search_path=pg_catalog,private,pg_temp as $$ select coalesce((select token=p_token from private.ai_chat_worker_config where singleton),false) $$;
+revoke all on function public.ai_chat_verify_worker(text) from public,anon,authenticated;
+grant execute on function public.ai_chat_verify_worker(text) to service_role;
+create or replace function private.ai_chat_kick() returns void language plpgsql security definer set search_path=pg_catalog,private,public,pg_temp as $$
+begin
+ update public.ai_chat_slack_jobs set status='failed',error='Intentos agotados' where attempts>=5 and ((status='pending' and next_attempt<=now()) or (status='processing' and lease_until<now()));
+ if exists(select 1 from public.ai_chat_slack_jobs where attempts<5 and ((status='pending' and next_attempt<=now()) or (status='processing' and lease_until<now()))) then
+  perform net.http_post(url:='https://prweelxfuvbsdsxfopuh.supabase.co/functions/v1/trobbu-ai-chat/worker',headers:=jsonb_build_object('Content-Type','application/json','X-Trobbu-Worker',(select token from private.ai_chat_worker_config where singleton)),body:='{}'::jsonb,timeout_milliseconds:=100000);
+ end if;
+end $$;
+revoke all on function private.ai_chat_kick() from public,anon,authenticated,service_role;
+create or replace function private.ai_chat_slack_kick_trigger() returns trigger language plpgsql security definer set search_path=pg_catalog,private,pg_temp as $$ begin perform private.ai_chat_kick();return new;end $$;
+revoke all on function private.ai_chat_slack_kick_trigger() from public,anon,authenticated,service_role;
+create trigger trg_ai_chat_slack_kick after insert on public.ai_chat_slack_jobs for each row execute function private.ai_chat_slack_kick_trigger();
+select cron.schedule('trobbu-ai-chat-slack-recovery','* * * * *','select private.ai_chat_kick();');
+notify pgrst,'reload schema';
+
+
+
+-- TROBBU AI v17.30.45 hardening
+-- Serialize globally unique request IDs before checking ownership.
+do $patch$ declare d text:=pg_get_functiondef('public.ai_chat_begin(uuid,uuid,uuid,uuid,text)'::regprocedure);begin
+ d:=replace(d,' perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||p_user::text||p_conversation::text,173045));',' perform pg_advisory_xact_lock(hashtextextended(p_id::text,1730451));'||chr(10)||' perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||p_user::text||p_conversation::text,173045));');
+ if strpos(d,'1730451')=0 then raise exception 'Unexpected chat begin function';end if;
+ execute d;
+end $patch$;
+do $patch$ declare d text:=pg_get_functiondef('public.ai_chat_link_slack(text,text,text)'::regprocedure);begin
+ d:=replace(d,' select * into c from public.ai_chat_slack_codes',' perform pg_advisory_xact_lock(hashtextextended(p_team||''|''||p_slack_user,1730452));'||chr(10)||' select * into c from public.ai_chat_slack_codes');
+ d:=replace(d,' update public.ai_chat_slack_codes set used_at=now() where hash=p_hash;return true;', ' if not exists(select 1 from public.ai_chat_slack_links l where l.team_id=p_team and l.slack_user=p_slack_user and l.workspace_id=c.workspace_id and l.user_id=c.user_id) then return false;end if;'||chr(10)||' update public.ai_chat_slack_codes set used_at=now() where hash=p_hash;return true;');
+ if strpos(d,'1730452')=0 or strpos(d,'then return false;end if;'||chr(10)||' update public.ai_chat_slack_codes')=0 then raise exception 'Unexpected Slack linking function';end if;
+ execute d;
+end $patch$;
+create table public.ai_chat_inference_calls(id uuid primary key default gen_random_uuid(),model text not null,created_at timestamptz not null default now(),lease_until timestamptz not null default now()+interval '50 seconds',finished_at timestamptz);
+create index ai_chat_inference_window on public.ai_chat_inference_calls(model,created_at);
+alter table public.ai_chat_inference_calls enable row level security;
+revoke all on public.ai_chat_inference_calls from public,anon,authenticated;
+grant all on public.ai_chat_inference_calls to service_role;
+create or replace function public.ai_chat_reserve_inference(p_model text) returns uuid language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+declare v uuid;begin
+ if p_model not in ('openai/gpt-oss-20b','openai/gpt-oss-120b') then raise exception 'Modelo no permitido';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_model,1730453));
+ if (select count(*) from public.ai_chat_inference_calls where model=p_model and created_at>now()-interval '60 seconds')>=6 or (select count(*) from public.ai_chat_inference_calls where model=p_model and created_at>now()-interval '24 hours')>=75 or (select count(*) from public.ai_chat_inference_calls where model=p_model and finished_at is null and lease_until>now())>=3 then return null;end if;
+ insert into public.ai_chat_inference_calls(model) values(p_model) returning id into v;return v;
+end $$;
+revoke all on function public.ai_chat_reserve_inference(text) from public,anon,authenticated;
+grant execute on function public.ai_chat_reserve_inference(text) to service_role;
+notify pgrst,'reload schema';
+
