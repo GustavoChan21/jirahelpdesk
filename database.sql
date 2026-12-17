@@ -18724,3 +18724,135 @@ drop policy if exists assistant_identity_update on public.workspace_assistant_id
 create policy assistant_identity_update on public.workspace_assistant_identity for update to authenticated using(private.is_workspace_superadmin(workspace_id,(select auth.uid()))) with check(private.is_workspace_superadmin(workspace_id,(select auth.uid())));
 notify pgrst,'reload schema';
 commit;
+
+-- Jira TROBBU v17.30.51
+begin;
+-- Knowledge category compatibility, applied to production after v17.30.50.
+alter table public.knowledge_categories add column if not exists code text;
+update public.knowledge_categories set code=slug where code is null;
+alter table public.knowledge_categories alter column code set not null;
+create unique index if not exists knowledge_categories_workspace_code_uidx on public.knowledge_categories(workspace_id,code);
+create or replace function private.sync_knowledge_category_code_slug() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if TG_OP='INSERT' then new.code:=coalesce(nullif(btrim(new.code),''),nullif(btrim(new.slug),''));new.slug:=coalesce(nullif(btrim(new.slug),''),new.code);
+ else if new.code is distinct from old.code and new.slug is not distinct from old.slug then new.slug:=new.code;elsif new.slug is distinct from old.slug and new.code is not distinct from old.code then new.code:=new.slug;end if;end if;
+ if new.code is null or new.slug is null or btrim(new.code)='' or btrim(new.slug)='' then raise exception 'El código de la categoría es obligatorio' using errcode='23514';end if;
+ if new.code is distinct from new.slug then raise exception 'El código y el slug de la categoría deben coincidir' using errcode='23514';end if;
+ return new;
+end $$;
+revoke all on function private.sync_knowledge_category_code_slug() from public,anon,authenticated;
+drop trigger if exists trg_sync_knowledge_category_code_slug on public.knowledge_categories;
+create trigger trg_sync_knowledge_category_code_slug before insert or update of code,slug on public.knowledge_categories for each row execute function private.sync_knowledge_category_code_slug();
+notify pgrst,'reload schema';
+-- v17.30.51: private document library and authorized retrieval.
+create table if not exists public.knowledge_documents (
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ title text not null check(length(btrim(title)) between 1 and 180), file_name text not null check(length(file_name) between 1 and 255),
+ extension text not null check(extension ~ '^[a-z0-9]{1,16}$'), size_bytes bigint not null check(size_bytes between 1 and 26214400),
+ version_id uuid not null default gen_random_uuid(), version_number int not null default 1 check(version_number>0),
+ storage_path text generated always as (workspace_id::text||'/'||id::text||'/'||version_id::text||'.'||extension) stored,
+ extracted_text text not null default '' check(length(extracted_text)<=150000),
+ status text not null default 'draft' check(status in ('draft','published','archived')),
+ processing_state text not null default 'needs_text' check(processing_state in ('ready','needs_text')),
+ access_rules jsonb not null default '{"mode":"workspace","users":[],"roles":[],"positions":[]}'::jsonb check(access_rules->>'mode' in ('workspace','restricted')),
+ uploaded_by uuid not null references auth.users(id), created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+ check(processing_state<>'ready' or length(btrim(extracted_text))>0), check(status<>'published' or processing_state='ready'), unique(storage_path)
+);
+create index if not exists knowledge_documents_workspace_idx on public.knowledge_documents(workspace_id,status,updated_at desc);
+alter table public.knowledge_documents enable row level security;
+revoke all on public.knowledge_documents from public,anon,authenticated;
+grant select,insert,update,delete on public.knowledge_documents to authenticated;
+grant all on public.knowledge_documents to service_role;
+-- The configured allowlist is authoritative, including custom text/file extensions.
+create or replace function private.knowledge_doc_extension(w uuid,e text,n bigint) returns boolean language sql stable security invoker set search_path=pg_catalog,public,pg_temp as $$
+ select e ~ '^[a-z0-9]{1,16}$' and e not in ('html','htm','svgz','exe','msi','dll','bat','cmd','com','scr','ps1','vbs','hta','apk','jar','sh') and n between 1 and (case when e in ('jpg','jpeg','png','webp','gif') then 15728640 else 26214400 end) and exists(select 1 from public.workspace_settings s where s.workspace_id=w and s.attachment_extensions ? e);
+$$;
+revoke all on function private.knowledge_doc_extension(uuid,text,bigint) from public,anon;
+grant execute on function private.knowledge_doc_extension(uuid,text,bigint) to authenticated,service_role;
+create or replace function private.knowledge_doc_guard() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if tg_op='UPDATE' then
+  if new.workspace_id<>old.workspace_id or new.id<>old.id or new.uploaded_by<>old.uploaded_by or new.created_at<>old.created_at then raise exception 'Identidad del documento inmutable'; end if;
+  if new.version_id<>old.version_id then
+   if new.version_number<>old.version_number+1 or new.status<>'draft' then raise exception 'La sustitución requiere una nueva versión en borrador'; end if;
+  elsif new.version_number<>old.version_number or new.extension<>old.extension or new.file_name<>old.file_name or new.size_bytes<>old.size_bytes then raise exception 'El archivo solo puede cambiar en una nueva versión';end if;
+  if new.extracted_text is distinct from old.extracted_text and new.status='published' then raise exception 'Revisa el texto en borrador antes de publicar'; end if;
+ end if;
+ if tg_op='INSERT' or new.version_id is distinct from old.version_id then
+  if not private.knowledge_doc_extension(new.workspace_id,new.extension,new.size_bytes) then raise exception 'Extensión o tamaño no permitido' using errcode='23514'; end if;
+ end if;
+ new.updated_at:=now(); return new;
+end $$;
+drop trigger if exists knowledge_doc_guard_v51 on public.knowledge_documents;
+create trigger knowledge_doc_guard_v51 before insert or update on public.knowledge_documents for each row execute function private.knowledge_doc_guard();
+revoke all on function private.knowledge_doc_guard() from public,anon,authenticated;
+drop policy if exists knowledge_doc_read on public.knowledge_documents;
+create policy knowledge_doc_read on public.knowledge_documents for select to authenticated using(private.has_workspace_permission(workspace_id,'edit_knowledge') or (status='published' and private.knowledge_audience_v27(workspace_id,access_rules)));
+drop policy if exists knowledge_doc_insert on public.knowledge_documents;
+create policy knowledge_doc_insert on public.knowledge_documents for insert to authenticated with check(uploaded_by=(select auth.uid()) and private.has_workspace_permission(workspace_id,'edit_knowledge') and status='draft');
+drop policy if exists knowledge_doc_update on public.knowledge_documents;
+create policy knowledge_doc_update on public.knowledge_documents for update to authenticated using(private.has_workspace_permission(workspace_id,'edit_knowledge')) with check(private.has_workspace_permission(workspace_id,'edit_knowledge'));
+drop policy if exists knowledge_doc_delete on public.knowledge_documents;
+create policy knowledge_doc_delete on public.knowledge_documents for delete to authenticated using(private.has_workspace_permission(workspace_id,'delete_knowledge') and private.has_workspace_permission(workspace_id,'edit_knowledge'));
+insert into storage.buckets(id,name,public,file_size_limit,allowed_mime_types) values('knowledge-documents','knowledge-documents',false,26214400,array['application/octet-stream']) on conflict(id) do nothing;
+create or replace function private.knowledge_doc_path_edit(p text) returns boolean language plpgsql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ if p !~ '^[0-9a-f-]{36}/[0-9a-f-]{36}/[0-9a-f-]{36}\.[a-z0-9]{1,16}$' then return false;end if;
+ return private.has_workspace_permission(split_part(p,'/',1)::uuid,'edit_knowledge');
+exception when invalid_text_representation then return false;
+end $$;
+revoke all on function private.knowledge_doc_path_edit(text) from public,anon;
+grant execute on function private.knowledge_doc_path_edit(text) to authenticated;
+drop policy if exists knowledge_doc_storage_read on storage.objects;
+create policy knowledge_doc_storage_read on storage.objects for select to authenticated using(bucket_id='knowledge-documents' and (private.knowledge_doc_path_edit(name) or exists(select 1 from public.knowledge_documents d where d.storage_path=name and d.status='published' and private.knowledge_audience_v27(d.workspace_id,d.access_rules))));
+drop policy if exists knowledge_doc_storage_upload on storage.objects;
+create policy knowledge_doc_storage_upload on storage.objects for insert to authenticated with check(bucket_id='knowledge-documents' and private.knowledge_doc_path_edit(name) and private.knowledge_doc_extension(split_part(name,'/',1)::uuid,split_part(name,'.',2),coalesce((metadata->>'size')::bigint,1)));
+drop policy if exists knowledge_doc_storage_delete on storage.objects;
+create policy knowledge_doc_storage_delete on storage.objects for delete to authenticated using(bucket_id='knowledge-documents' and private.knowledge_doc_path_edit(name) and not exists(select 1 from public.knowledge_documents d where d.storage_path=name));
+-- Only published current versions, with the same audience rules as Knowledge.
+create or replace function public.ai_chat_document_context(p_workspace uuid,p_user uuid,p_question text default '') returns jsonb language plpgsql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare h text; n int; v jsonb;
+begin
+ if not exists(select 1 from public.workspace_members m where m.workspace_id=p_workspace and m.user_id=p_user and m.active) then raise exception 'Miembro activo requerido' using errcode='42501';end if;
+ with allowed as materialized (
+ select d.* from public.knowledge_documents d join public.workspace_members m on m.workspace_id=d.workspace_id and m.user_id=p_user and m.active
+ where d.workspace_id=p_workspace and d.status='published' and d.processing_state='ready' and private.member_has_permission(p_workspace,p_user,'view_knowledge') and (d.access_rules->>'mode'='workspace' or (d.access_rules->>'mode'='restricted' and ((d.access_rules->'users') ? m.user_id::text or (d.access_rules->'positions') ? m.job_title_id::text or (d.access_rules->'roles') ? m.role_id::text)))
+ ), terms as (select distinct t from regexp_split_to_table(lower(translate(left(coalesce(p_question,''),3000),'áéíóúüñÁÉÍÓÚÜÑ','aeiouunAEIOUUN')),'[^a-z0-9]+') t where length(t)>=3 and t not in ('como','para','que','con','del','las','los','una','por','the','and','what','how','with','this','that','can','are','trobbu')),
+ chunks as (select a.id,a.version_id,a.version_number,a.title,a.file_name,a.updated_at,(g-1)/1200+1 part,substring(a.extracted_text from g for 1450) content from allowed a cross join lateral generate_series(1,length(a.extracted_text),1200) g where exists(select 1 from terms)),
+ ranked as (select c.*,(select count(*) from terms t where position(t.t in lower(translate(c.content||' '||c.title||' '||c.file_name,'áéíóúüñÁÉÍÓÚÜÑ','aeiouunAEIOUUN')))>0) score from chunks c),
+ top as (select * from ranked where score>0 order by score desc,updated_at desc,id,part limit 12)
+ select (select md5(coalesce(string_agg(id::text||version_id::text||updated_at::text||access_rules::text,'|' order by id),'')) from allowed),(select count(*) from allowed),coalesce((select jsonb_agg(jsonb_build_object('document_id',id,'version_id',version_id,'version',version_number,'title',title,'summary',file_name,'content',content,'part',part,'published_at',updated_at) order by score desc,updated_at desc,id,part) from top),'[]'::jsonb) into h,n,v;
+ return jsonb_build_object('hash',h,'count',n,'sources',v);
+end $$;
+revoke all on function public.ai_chat_document_context(uuid,uuid,text) from public,anon,authenticated;
+grant execute on function public.ai_chat_document_context(uuid,uuid,text) to service_role;
+-- All chat histories are owner-only; source permissions are checked again on reads.
+drop policy if exists ai_chat_exclude_quarantined on public.ai_chat_turns;
+drop policy if exists ai_chat_own_read on public.ai_chat_turns;
+create policy ai_chat_own_read on public.ai_chat_turns for select to authenticated using(not slack_quarantined and not quarantined and user_id=(select auth.uid()) and private.is_workspace_member(workspace_id) and not exists(select 1 from jsonb_array_elements(sources) x where not (case when x ? 'document_id' and x->>'document_id' is not null then exists(select 1 from public.knowledge_documents d where d.id::text=x->>'document_id' and d.version_id::text=x->>'version_id' and d.workspace_id=ai_chat_turns.workspace_id and d.status='published' and d.processing_state='ready' and private.knowledge_audience_v27(d.workspace_id,d.access_rules)) else exists(select 1 from public.knowledge_articles a where a.id::text=x->>'article_id' and a.workspace_id=ai_chat_turns.workspace_id and a.status='published' and private.knowledge_audience_v27(a.workspace_id,a.access_rules)) end)));
+notify pgrst,'reload schema';
+-- v51 guard: validate the actual original object for authenticated operations.
+create or replace function private.knowledge_doc_guard() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare path text;
+begin
+ if tg_op='UPDATE' then
+  if new.workspace_id<>old.workspace_id or new.id<>old.id or new.uploaded_by<>old.uploaded_by or new.created_at<>old.created_at then raise exception 'Identidad del documento inmutable'; end if;
+  if new.version_id<>old.version_id then
+   if new.version_number<>old.version_number+1 or new.status<>'draft' then raise exception 'La sustitución requiere una nueva versión en borrador'; end if;
+  elsif new.version_number<>old.version_number or new.extension<>old.extension or new.file_name<>old.file_name or new.size_bytes<>old.size_bytes then raise exception 'El archivo solo puede cambiar en una nueva versión';end if;
+  if new.extracted_text is distinct from old.extracted_text and new.status='published' then raise exception 'Revisa el texto en borrador antes de publicar'; end if;
+  if new.access_rules is distinct from old.access_rules and current_user='authenticated' and not private.is_workspace_superadmin(new.workspace_id,(select auth.uid())) then raise exception 'Solo Superadmin puede cambiar la audiencia' using errcode='42501';end if;
+ end if;
+ if tg_op='INSERT' or new.version_id is distinct from old.version_id then
+  if not private.knowledge_doc_extension(new.workspace_id,new.extension,new.size_bytes) then raise exception 'Extensión o tamaño no permitido' using errcode='23514'; end if;
+ end if;
+ if current_user='authenticated' then
+  path:=new.workspace_id::text||'/'||new.id::text||'/'||new.version_id::text||'.'||new.extension;
+  if not exists(select 1 from storage.objects o where o.bucket_id='knowledge-documents' and o.name=path and (o.metadata->>'size')::bigint=new.size_bytes) then raise exception 'Archivo original no disponible o tamaño no coincide';end if;
+ end if;
+ new.updated_at:=now(); return new;
+end $$;
+revoke all on function private.knowledge_doc_guard() from public,anon,authenticated;
+notify pgrst,'reload schema';
+
+commit;
