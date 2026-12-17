@@ -18672,3 +18672,55 @@ revoke all on function public.ai_chat_vacation_query(uuid,uuid,text,boolean,bool
 grant execute on function public.ai_chat_vacation_query(uuid,uuid,text,boolean,boolean,text,date,date,date,boolean) to service_role;
 notify pgrst,'reload schema';
 commit;
+-- v17.30.48: channel provenance and workspace visual identity (incremental only).
+begin;
+alter table public.ai_chat_slack_jobs add column if not exists verified_dm boolean not null default false;
+alter table public.ai_chat_slack_jobs add column if not exists channel_verified boolean not null default false;
+alter table public.ai_chat_turns add column if not exists message_channel text not null default 'unknown' check(message_channel in ('jira','slack','unknown'));
+alter table public.ai_chat_turns add column if not exists slack_delivery text check(slack_delivery in ('pending','processing','delivered','failed'));
+create index if not exists ai_chat_slack_jobs_request_idx on public.ai_chat_slack_jobs(request_id);
+-- Never infer Slack from a question or conversation title. Old unverified events stay unknown.
+update public.ai_chat_turns t set message_channel='slack',slack_delivery=j.status from public.ai_chat_slack_jobs j where j.request_id=t.id and j.verified_dm and j.channel_verified;
+-- Existing rows with no retained Slack evidence stay unknown; new web requests are Jira.
+create or replace function private.ai_chat_set_channel_v48() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+declare j record;
+begin
+ select status,verified_dm,channel_verified into j from public.ai_chat_slack_jobs where request_id=new.id limit 1;
+ if found then
+   if j.verified_dm and j.channel_verified then new.message_channel:='slack';new.slack_delivery:=j.status;
+   else new.message_channel:='unknown';new.slack_delivery:=null; end if;
+ else new.message_channel:='jira';new.slack_delivery:=null; end if;
+ return new;
+end $$;
+revoke all on function private.ai_chat_set_channel_v48() from public,anon,authenticated;
+drop trigger if exists trg_ai_chat_set_channel_v48 on public.ai_chat_turns;
+create trigger trg_ai_chat_set_channel_v48 before insert on public.ai_chat_turns for each row execute function private.ai_chat_set_channel_v48();
+create or replace function private.ai_chat_sync_delivery_v48() returns trigger language plpgsql security invoker set search_path=pg_catalog,public,pg_temp as $$
+begin
+ if new.verified_dm and new.channel_verified then
+  update public.ai_chat_turns set message_channel='slack',slack_delivery=new.status where id=new.request_id and (message_channel is distinct from 'slack' or slack_delivery is distinct from new.status);
+ end if;
+ return new;
+end $$;
+revoke all on function private.ai_chat_sync_delivery_v48() from public,anon,authenticated;
+drop trigger if exists trg_ai_chat_sync_delivery_v48 on public.ai_chat_slack_jobs;
+create trigger trg_ai_chat_sync_delivery_v48 after update of status,verified_dm,channel_verified on public.ai_chat_slack_jobs for each row execute function private.ai_chat_sync_delivery_v48();
+create table if not exists public.workspace_assistant_identity (
+ workspace_id uuid primary key references public.workspaces(id) on delete cascade,
+ ai_name text not null default 'TROBBU AI' check(char_length(btrim(ai_name)) between 1 and 60),
+ knowledge_name text not null default 'Knowledge' check(char_length(btrim(knowledge_name)) between 1 and 60),
+ ai_avatar text check(ai_avatar is null or (length(ai_avatar)<=180000 and ai_avatar ~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')),
+ knowledge_avatar text check(knowledge_avatar is null or (length(knowledge_avatar)<=180000 and knowledge_avatar ~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$'))
+);
+alter table public.workspace_assistant_identity enable row level security;
+revoke all on public.workspace_assistant_identity from public,anon,authenticated;
+grant select,insert,update on public.workspace_assistant_identity to authenticated;
+grant all on public.workspace_assistant_identity to service_role;
+drop policy if exists assistant_identity_read on public.workspace_assistant_identity;
+create policy assistant_identity_read on public.workspace_assistant_identity for select to authenticated using(private.is_workspace_member(workspace_id));
+drop policy if exists assistant_identity_insert on public.workspace_assistant_identity;
+create policy assistant_identity_insert on public.workspace_assistant_identity for insert to authenticated with check(private.is_workspace_superadmin(workspace_id,(select auth.uid())));
+drop policy if exists assistant_identity_update on public.workspace_assistant_identity;
+create policy assistant_identity_update on public.workspace_assistant_identity for update to authenticated using(private.is_workspace_superadmin(workspace_id,(select auth.uid()))) with check(private.is_workspace_superadmin(workspace_id,(select auth.uid())));
+notify pgrst,'reload schema';
+commit;
