@@ -18820,7 +18820,7 @@ begin
  ), terms as (select distinct t from regexp_split_to_table(lower(translate(left(coalesce(p_question,''),3000),'áéíóúüñÁÉÍÓÚÜÑ','aeiouunAEIOUUN')),'[^a-z0-9]+') t where length(t)>=3 and t not in ('como','para','que','con','del','las','los','una','por','the','and','what','how','with','this','that','can','are','trobbu')),
  chunks as (select a.id,a.version_id,a.version_number,a.title,a.file_name,a.updated_at,(g-1)/1200+1 part,substring(a.extracted_text from g for 1450) content from allowed a cross join lateral generate_series(1,length(a.extracted_text),1200) g where exists(select 1 from terms)),
  ranked as (select c.*,(select count(*) from terms t where position(t.t in lower(translate(c.content||' '||c.title||' '||c.file_name,'áéíóúüñÁÉÍÓÚÜÑ','aeiouunAEIOUUN')))>0) score from chunks c),
- top as (select * from ranked where score>0 order by score desc,updated_at desc,id,part limit 12)
+ diversified as (select ranked.*,row_number() over(partition by id order by score desc,updated_at desc,part) source_rank from ranked where score>0), top as (select * from diversified order by (source_rank=1) desc,score desc,updated_at desc,id,part limit 12)
  select (select md5(coalesce(string_agg(id::text||version_id::text||updated_at::text||access_rules::text,'|' order by id),'')) from allowed),(select count(*) from allowed),coalesce((select jsonb_agg(jsonb_build_object('document_id',id,'version_id',version_id,'version',version_number,'title',title,'summary',file_name,'content',content,'part',part,'published_at',updated_at) order by score desc,updated_at desc,id,part) from top),'[]'::jsonb) into h,n,v;
  return jsonb_build_object('hash',h,'count',n,'sources',v);
 end $$;
@@ -18853,6 +18853,26 @@ begin
  new.updated_at:=now(); return new;
 end $$;
 revoke all on function private.knowledge_doc_guard() from public,anon,authenticated;
+notify pgrst,'reload schema';
+
+-- Production hotfixes from v17.30.51, retained for reproducible installs.
+grant usage on schema private to service_role;
+grant execute on function private.member_has_permission(uuid,uuid,text) to service_role;
+update storage.buckets d set allowed_mime_types=(select array_agg(distinct mime order by mime) from unnest(coalesce(d.allowed_mime_types,array[]::text[])||coalesce((select allowed_mime_types from storage.buckets where id='jira-evidence'),array[]::text[])||array['application/octet-stream','application/json','application/xml','text/xml','text/markdown','text/x-markdown','application/javascript','text/javascript','text/css','application/typescript','text/typescript','text/tsx','text/jsx','application/sql','text/x-sql','application/yaml','application/x-yaml','text/yaml','text/x-yaml','text/x-python','application/x-python-code','application/rtf','application/pdf']) mime) where d.id='knowledge-documents';
+create or replace function private.ai_chat_unique_sources_v51(p_sources jsonb) returns jsonb language sql immutable security invoker set search_path=pg_catalog,pg_temp as $$
+ with entries as (
+ select value v, ordinality ord, case when nullif(value->>'document_id','') is not null and nullif(value->>'version_id','') is not null then 'document:'||(value->>'document_id')||':'||(value->>'version_id') when nullif(value->>'article_id','') is not null and nullif(value->>'version_id','') is not null then 'article:'||(value->>'article_id')||':'||(value->>'version_id') else 'entry:'||ordinality::text end k from jsonb_array_elements(case when jsonb_typeof(p_sources)='array' then p_sources else '[]'::jsonb end) with ordinality
+ ), grouped as (
+ select min(ord) first_ord,(array_agg(v order by ord))[1] first_value,count(*) n,jsonb_agg(distinct v->'part') filter(where v->'part' is not null) parts,jsonb_agg(distinct v->'ref') filter(where v->'ref' is not null) refs from entries group by k
+ ) select case when jsonb_typeof(p_sources) is distinct from 'array' then p_sources else coalesce(jsonb_agg(case when n>1 then first_value||jsonb_build_object('parts',coalesce(parts,'[]'::jsonb),'refs',coalesce(refs,'[]'::jsonb)) else first_value end order by first_ord),'[]'::jsonb) end from grouped;
+$$;
+revoke all on function private.ai_chat_unique_sources_v51(jsonb) from public,anon,authenticated;
+grant execute on function private.ai_chat_unique_sources_v51(jsonb) to service_role;
+create or replace function private.ai_chat_unique_sources_trigger_v51() returns trigger language plpgsql security invoker set search_path=pg_catalog,private,pg_temp as $$ begin new.sources:=private.ai_chat_unique_sources_v51(new.sources);return new;end $$;
+revoke all on function private.ai_chat_unique_sources_trigger_v51() from public,anon,authenticated;
+drop trigger if exists trg_ai_chat_unique_sources_v51 on public.ai_chat_turns;
+create trigger trg_ai_chat_unique_sources_v51 before insert or update of sources on public.ai_chat_turns for each row execute function private.ai_chat_unique_sources_trigger_v51();
+update public.ai_chat_turns set sources=private.ai_chat_unique_sources_v51(sources) where sources is distinct from private.ai_chat_unique_sources_v51(sources);
 notify pgrst,'reload schema';
 
 commit;

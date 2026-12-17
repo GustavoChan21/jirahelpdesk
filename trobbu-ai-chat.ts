@@ -19,14 +19,18 @@ function retrieve(sources:any[],query:string){
  const terms=words(query);const out:any[]=[];
  for(const s of sources){const title=plain(s.title),body=s.document_id?String(s.content||'').trim():plain(s.content),summary=plain(s.summary);if(!body&&!summary)continue;const chunks=s.document_id?[body]:(body.match(/.{1,1400}(?:\s|$)|.{1,1400}/g)||['']);
  for(let i=0;i<chunks.length;i++){const t=words(title+' '+summary),c=words(chunks[i]);let score=0;for(const w of terms){if(t.has(w))score+=1;if(c.has(w))score+=3;}out.push({...s,title,content:(summary?'Referencia: '+summary.slice(0,250)+'\n':'')+chunks[i],score,part:s.document_id?s.part:i+1});}}
- return out.filter(s=>s.score>0).sort((a,b)=>b.score-a.score).slice(0,6).map((s,i)=>({ref:String(i+1),...(s.document_id?{document_id:s.document_id}:{article_id:s.article_id}),version_id:s.version_id,version:s.version,title:s.title,published_at:s.published_at,part:s.part,content:s.content}));
+ const ranked=out.filter(s=>s.score>0).sort((a,b)=>b.score-a.score);
+ const first:any[]=[],extra:any[]=[],seen=new Set<string>();
+ for(const s of ranked){const k=(s.document_id?'document:'+s.document_id:'article:'+s.article_id)+':'+s.version_id;if(seen.has(k))extra.push(s);else{seen.add(k);first.push(s);}}
+ const selected=[...first,...extra].slice(0,6);
+ return selected.map((s,i)=>({ref:String(i+1),...(s.document_id?{document_id:s.document_id}:{article_id:s.article_id}),version_id:s.version_id,version:s.version,title:s.title,published_at:s.published_at,part:s.part,content:s.content}));
 }
 const noEvidence='No encontré información corporativa publicada y autorizada suficiente para responder esta pregunta.';
 class ChatError extends Error{status:number;retryAfter:number;constructor(msg:string,status=400,retryAfter=0){super(msg);this.status=status;this.retryAfter=retryAfter;}}
 async function checked(p:any){const {data,error}=await p;if(error)throw new ChatError('No fue posible completar la operación en Supabase.',503);return data;}
 async function context(db:any,w:string,u:string,q=''){
  const [a,d]=await Promise.all([db.rpc('ai_chat_context',{p_workspace:w,p_user:u}),db.rpc('ai_chat_document_context',{p_workspace:w,p_user:u,p_question:q})]);
- const error=a.error||d.error;if(error)throw new ChatError(error.code==='42501'?'No tienes acceso a este espacio de trabajo.':'No fue posible consultar el conocimiento autorizado.',error.code==='42501'?403:503);
+ const error=a.error||d.error;if(error)throw new ChatError(error.code==='42501'&&error.message==='Miembro activo requerido'?'No tienes acceso a este espacio de trabajo.':'No fue posible consultar el conocimiento autorizado.',error.code==='42501'&&error.message==='Miembro activo requerido'?403:503);
  return {sources:[...(a.data.sources||[]),...(d.data.sources||[])],hash:await digest('documents-v51|'+a.data.hash+'|'+d.data.hash),authorized_count:(a.data.sources||[]).length+Number(d.data.count||0)};
 }
 async function askGroq(question:string,history:any[],sources:any[],fetcher:typeof fetch=fetch){
@@ -118,7 +122,7 @@ async function processSlack(db:any){
     if(!link)reply='Vincula tu cuenta desde Jira → Asistente → Vincular Slack. No compartas el código con nadie.';
     else{w=link.workspace_id;u=link.user_id;const h=await digest(j.team_id+'|'+j.slack_user+'|'+j.channel_id+'|'+j.thread_ts);const conversation=h.slice(0,8)+'-'+h.slice(8,12)+'-4'+h.slice(13,16)+'-8'+h.slice(17,20)+'-'+h.slice(20,32);const row=await runChat(db,w,u,conversation,j.request_id,j.question);replyHash=row.source_hash;
      const url=new URL(appUrl());url.searchParams.set('view','assistant');url.searchParams.set('workspace',w);url.searchParams.set('conversation',conversation);
-     reply=env('SLACK_REPLY_MODE')!=='link'?row.answer+(row.sources?.length?'\n\nFuentes: '+row.sources.map((s:any)=>{const link=new URL(appUrl());link.searchParams.set('view','knowledge');if(s.document_id){link.searchParams.set('tab','documents');link.searchParams.set('document',s.document_id);}else link.searchParams.set('knowledge',s.article_id);link.searchParams.set('workspace',w);return s.title+' · v'+s.version+' — '+link.toString();}).join('; '):''):'Tu respuesta está disponible en Jira: '+url.toString();
+     reply=env('SLACK_REPLY_MODE')!=='link'?row.answer+(row.sources?.length?'\n\nFuentes: '+row.sources.map((s:any)=>{const link=new URL(appUrl());link.searchParams.set('view','knowledge');if(s.document_id){link.searchParams.set('tab','documents');link.searchParams.set('document',s.document_id);if(s.version_id)link.searchParams.set('document_version',s.version_id);}else link.searchParams.set('knowledge',s.article_id);link.searchParams.set('workspace',w);return s.title+' · v'+s.version+' — '+link.toString();}).join('; '):''):'Tu respuesta está disponible en Jira: '+url.toString();
     }
    }
    await patch({reply_text:reply,reply_hash:replyHash,workspace_id:w,user_id:u,question:pair?'[Código de vinculación procesado]':j.question});
