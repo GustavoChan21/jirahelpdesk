@@ -672,3 +672,103 @@ update public.ai_chat_turns set sources=private.ai_chat_unique_sources_v51(sourc
 notify pgrst,'reload schema';
 
 commit;
+
+
+-- v17.30.56: stable Word SOP collection numbers (workspace + category).
+begin;
+-- Keep backfill and trigger installation atomic with respect to article/version writes.
+lock table public.knowledge_articles, public.knowledge_article_versions in share row exclusive mode;
+create table if not exists private.knowledge_sop_counters (
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  category_id uuid not null references public.knowledge_categories(id) on delete cascade,
+  last_number bigint not null default 0 check(last_number >= 0),
+  primary key(workspace_id, category_id)
+);
+alter table private.knowledge_sop_counters enable row level security;
+revoke all on table private.knowledge_sop_counters from public,anon,authenticated,service_role;
+create index if not exists knowledge_sop_counters_category_idx on private.knowledge_sop_counters(category_id);
+
+create table if not exists public.knowledge_sop_numbers (
+  article_id uuid not null references public.knowledge_articles(id) on delete cascade,
+  category_id uuid not null references public.knowledge_categories(id) on delete cascade,
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  collection_number bigint not null check(collection_number > 0),
+  primary key(article_id,category_id),
+  unique(workspace_id,category_id,collection_number)
+);
+create index if not exists knowledge_sop_numbers_category_idx on public.knowledge_sop_numbers(category_id);
+alter table public.knowledge_sop_numbers enable row level security;
+revoke all on table public.knowledge_sop_numbers from public,anon,authenticated,service_role;
+grant select on table public.knowledge_sop_numbers to authenticated,service_role;
+drop policy if exists knowledge_sop_numbers_select on public.knowledge_sop_numbers;
+-- Existing article and version RLS remain the source of authority.
+create policy knowledge_sop_numbers_select on public.knowledge_sop_numbers for select to authenticated using (
+  (select auth.uid()) is not null and (
+    exists(select 1 from public.knowledge_articles a
+           where a.id=knowledge_sop_numbers.article_id and a.workspace_id=knowledge_sop_numbers.workspace_id and a.category_id=knowledge_sop_numbers.category_id)
+    or exists(select 1 from public.knowledge_article_versions v
+              where v.article_id=knowledge_sop_numbers.article_id and v.workspace_id=knowledge_sop_numbers.workspace_id and v.category_id=knowledge_sop_numbers.category_id)
+  )
+);
+
+-- Privileged internal allocator, not a client RPC. The counter row serializes
+-- reservations within a collection; deleted articles never recycle their numbers.
+create or replace function private.reserve_knowledge_sop_number(p_workspace uuid,p_category uuid,p_article uuid)
+returns void language plpgsql security invoker set search_path=pg_catalog,pg_temp as $$
+declare n bigint;
+begin
+  if p_workspace is null or p_category is null or p_article is null then return; end if;
+  if not exists(select 1 from public.knowledge_articles a where a.id=p_article and a.workspace_id=p_workspace)
+    or not exists(select 1 from public.knowledge_categories c where c.id=p_category and c.workspace_id=p_workspace) then return; end if;
+  if exists(select 1 from public.knowledge_sop_numbers s where s.article_id=p_article and s.category_id=p_category) then return; end if;
+  insert into private.knowledge_sop_counters(workspace_id,category_id,last_number)
+    values(p_workspace,p_category,0) on conflict(workspace_id,category_id) do nothing;
+  perform 1 from private.knowledge_sop_counters c where c.workspace_id=p_workspace and c.category_id=p_category for update;
+  if exists(select 1 from public.knowledge_sop_numbers s where s.article_id=p_article and s.category_id=p_category) then return; end if;
+  update private.knowledge_sop_counters c set last_number=c.last_number+1
+    where c.workspace_id=p_workspace and c.category_id=p_category returning last_number into n;
+  insert into public.knowledge_sop_numbers(article_id,category_id,workspace_id,collection_number)
+    values(p_article,p_category,p_workspace,n);
+end $$;
+revoke all on function private.reserve_knowledge_sop_number(uuid,uuid,uuid) from public,anon,authenticated,service_role;
+
+-- Trigger function is inaccessible to clients; it only reserves for valid rows
+-- already accepted by the article/version authorization and constraints.
+create or replace function private.knowledge_sop_number_from_row()
+returns trigger language plpgsql security definer set search_path=pg_catalog,pg_temp as $$
+begin
+  if tg_table_schema='public' and tg_table_name='knowledge_articles' then
+    perform private.reserve_knowledge_sop_number(new.workspace_id,new.category_id,new.id);
+  elsif tg_table_schema='public' and tg_table_name='knowledge_article_versions' then
+    perform private.reserve_knowledge_sop_number(new.workspace_id,new.category_id,new.article_id);
+  end if;
+  return new;
+end $$;
+revoke all on function private.knowledge_sop_number_from_row() from public,anon,authenticated,service_role;
+drop trigger if exists trg_knowledge_sop_number_article on public.knowledge_articles;
+create trigger trg_knowledge_sop_number_article after insert or update of category_id on public.knowledge_articles
+  for each row execute function private.knowledge_sop_number_from_row();
+drop trigger if exists trg_knowledge_sop_number_version on public.knowledge_article_versions;
+create trigger trg_knowledge_sop_number_version after insert or update of category_id on public.knowledge_article_versions
+  for each row execute function private.knowledge_sop_number_from_row();
+
+-- Historical versions get their own category association, but all revisions of
+-- an article within the same category use the same immutable reservation.
+do $$
+declare r record;
+begin
+  for r in
+    select workspace_id,category_id,article_id,min(created_at) as first_seen
+    from (
+      select workspace_id,category_id,id as article_id,created_at from public.knowledge_articles
+      union all
+      select workspace_id,category_id,article_id,created_at from public.knowledge_article_versions
+    ) x where category_id is not null
+    group by workspace_id,category_id,article_id
+    order by workspace_id,category_id,min(created_at),article_id
+  loop
+    perform private.reserve_knowledge_sop_number(r.workspace_id,r.category_id,r.article_id);
+  end loop;
+end $$;
+notify pgrst,'reload schema';
+commit;
