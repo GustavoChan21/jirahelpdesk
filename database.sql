@@ -18635,3 +18635,40 @@ drop policy if exists ai_chat_own_read on public.ai_chat_turns;
 create policy ai_chat_own_read on public.ai_chat_turns for select to authenticated using(not slack_quarantined and user_id=auth.uid() and private.is_workspace_member(workspace_id) and not exists(select 1 from jsonb_array_elements(sources) x where not exists(select 1 from public.knowledge_articles a where a.id=(x->>'article_id')::uuid and a.workspace_id=ai_chat_turns.workspace_id and a.status='published' and private.knowledge_audience_v27(a.workspace_id,a.access_rules))));
 notify pgrst,'reload schema';
 commit;
+-- v17.30.47: private, live vacation queries; server-only RPC.
+begin;
+alter table public.ai_chat_slack_jobs add column if not exists verified_dm boolean not null default false;
+alter table public.ai_chat_turns add column if not exists quarantined boolean not null default false;
+create or replace function public.ai_chat_vacation_query(p_workspace uuid,p_user uuid,p_question text,p_self boolean,p_general boolean,p_status text,p_start date,p_end date,p_today date,p_balance boolean) returns jsonb
+language plpgsql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+declare target uuid; person text; matches uuid[]; names text[]; kind text; rows jsonb; counts jsonb; yr int; allowed numeric; adjustment numeric; used numeric;
+begin
+ if not exists(select 1 from public.workspace_members where workspace_id=p_workspace and user_id=p_user and active) then raise exception 'Miembro activo requerido' using errcode='42501';end if;
+ if p_question is null or length(p_question)>3000 or p_today is null or (p_start is null)<>(p_end is null) or p_end<p_start or p_end-p_start>31 or (p_status is not null and p_status not in ('approved','pending','rejected','cancelled')) then raise exception 'Consulta inválida';end if;
+ if p_self then target:=p_user;kind:='self';
+ else
+  with people as (select m.user_id,p.full_name,regexp_replace(lower(translate(p.full_name,'áéíóúüñÁÉÍÓÚÜÑ','aeiouunAEIOUUN')),'[^a-z0-9]+',' ','g') norm from public.workspace_members m join public.profiles p on p.id=m.user_id where m.workspace_id=p_workspace and m.active and nullif(btrim(p.full_name),'') is not null), exact as (select * from people where position(' '||btrim(norm)||' ' in ' '||regexp_replace(p_question,'[^a-z0-9]+',' ','g')||' ')>0), partial as (select * from people where exists(select 1 from regexp_split_to_table(norm,' ') t where length(t)>=3 and t not in ('del','las','los','san','dia','sol','libre','vacaciones','aprobadas','aprobado','equipo','personal','hoy','manana','semana') and position(' '||t||' ' in ' '||regexp_replace(p_question,'[^a-z0-9]+',' ','g')||' ')>0)), chosen as (select * from exact union all select * from partial where not exists(select 1 from exact)) select array_agg(user_id order by full_name),array_agg(full_name order by full_name) into matches,names from chosen;
+  if cardinality(matches)>1 then return jsonb_build_object('kind','ambiguous','names',names); end if;
+  if cardinality(matches)=1 then target:=matches[1];person:=names[1];kind:=case when target=p_user then 'self' else 'person' end;
+  elsif p_general then kind:='team'; else return jsonb_build_object('kind','unknown');end if;
+ end if;
+ if p_balance and kind='self' then
+  yr:=extract(year from p_today)::int;
+  select coalesce(vb.allowed_days,ws.vacation_default_annual_days,12),coalesce(vb.adjustment_used_days,0) into allowed,adjustment from public.workspace_settings ws left join public.vacation_balances vb on vb.workspace_id=ws.workspace_id and vb.user_id=p_user and vb.year=yr where ws.workspace_id=p_workspace;
+  allowed:=coalesce(allowed,12);adjustment:=coalesce(adjustment,0);
+  select coalesce(sum(private.vacation_units_for_year(v.date_blocks,t.day_fraction,yr)),0)+adjustment into used from public.vacation_requests v join public.vacation_types t on t.id=v.vacation_type_id and t.workspace_id=v.workspace_id where v.workspace_id=p_workspace and v.user_id=p_user and v.status in ('approved','pending') and t.deducts_from_balance;
+  return jsonb_build_object('kind','balance','year',yr,'allowed',allowed,'used',used,'available',greatest(0,allowed-used));
+ end if;
+ if kind='self' then select coalesce(jsonb_object_agg(status,n),'{}'::jsonb) into counts from (select status,count(*) n from public.vacation_requests where workspace_id=p_workspace and user_id=target group by status) q; end if;
+ select coalesce(jsonb_agg(to_jsonb(x) order by x.start_date,x.name,x.end_date),'[]'::jsonb) into rows from (
+ select coalesce(p.full_name,'Colaborador') name,v.status,(b->>'start_date')::date start_date,(b->>'end_date')::date end_date,nullif(b->>'return_date','')::date return_date,v.half_day_period
+ from public.vacation_requests v join public.workspace_members m on m.workspace_id=v.workspace_id and m.user_id=v.user_id and m.active join public.profiles p on p.id=v.user_id
+ cross join lateral jsonb_array_elements(case when jsonb_typeof(v.date_blocks)='array' and jsonb_array_length(v.date_blocks)>0 then v.date_blocks else jsonb_build_array(jsonb_build_object('start_date',v.start_date,'end_date',v.end_date,'return_date',v.return_date)) end) b
+ where v.workspace_id=p_workspace and (target is null or v.user_id=target) and (kind='self' or v.status='approved') and (p_status is null or v.status=p_status) and (p_start is null or ((b->>'start_date')::date<=p_end and (b->>'end_date')::date>=p_start)) and (kind='self' or p_start is not null or (b->>'end_date')::date>=p_today)
+ order by (b->>'start_date')::date limit 100) x;
+ return jsonb_build_object('kind',kind,'name',person,'rows',rows,'counts',counts);
+end $$;
+revoke all on function public.ai_chat_vacation_query(uuid,uuid,text,boolean,boolean,text,date,date,date,boolean) from public,anon,authenticated;
+grant execute on function public.ai_chat_vacation_query(uuid,uuid,text,boolean,boolean,text,date,date,date,boolean) to service_role;
+notify pgrst,'reload schema';
+commit;
