@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PROD_APP_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
 
 function safeRedirect(value:unknown){
   try{
@@ -101,7 +101,7 @@ Deno.serve(async(req:Request)=>{
       return new Response(JSON.stringify({error:"Solo un Superadmin puede otorgar Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
-    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"].includes(k))):rawPermissions;
+    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
     const roleDefaults:Record<string,boolean>={};
     for(const key of PERMISSIONS)roleDefaults[key]=memberPermission({role:role.base_role,permissions:{}},role,key);
     const effective={...roleDefaults,...overrides};

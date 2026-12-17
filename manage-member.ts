@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PLATFORM_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
 function randomPassword(){const chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";const a=new Uint32Array(18);crypto.getRandomValues(a);return Array.from(a,n=>chars[n%chars.length]).join("")}
 function memberPermission(member:any,role:any,permission:string){
   if(member?.role==="superadmin")return true;
@@ -89,7 +89,7 @@ Deno.serve(async(req:Request)=>{
         const {data:overflow}=await admin.from("workspace_members").select("user_id,active").eq("workspace_id",workspaceId).eq("user_id",overflowUserId).maybeSingle();
         if(!overflow?.active)throw new Error("El responsable de respaldo no está activo en este workspace.");
       }
-      const rawPermissions=roleDef.code==="superadmin"?{}:cleanPermissions(body.permissions??target.permissions);const permissions=portal?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments"].includes(k))):rawPermissions;
+      const rawPermissions=roleDef.code==="superadmin"?{}:cleanPermissions(body.permissions??target.permissions);const permissions=portal?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
       const allProducts=roleDef.code==="superadmin"?true:portal?false:Boolean(body.all_products);
       let productIds=portal||allProducts?[]:(Array.isArray(body.product_ids)?[...new Set(body.product_ids.map((x:any)=>String(x)).filter(Boolean))]:[]);
       if(productIds.length){

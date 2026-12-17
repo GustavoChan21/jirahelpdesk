@@ -18595,3 +18595,43 @@ revoke all on function public.ai_chat_reserve_inference(text) from public,anon,a
 grant execute on function public.ai_chat_reserve_inference(text) to service_role;
 notify pgrst,'reload schema';
 
+-- v17.30.46: group names and current approved absences for active workspace members
+begin;
+alter table public.image_compression_assets add column if not exists batch_name text;
+do $$ begin
+ if not exists(select 1 from pg_constraint where conrelid='public.image_compression_assets'::regclass and conname='image_compression_batch_name_length') then
+ alter table public.image_compression_assets add constraint image_compression_batch_name_length check(batch_name is null or char_length(btrim(batch_name)) between 1 and 100);
+ end if;
+end $$;
+grant update(batch_name) on public.image_compression_assets to authenticated;
+drop policy if exists image_compression_assets_rename on public.image_compression_assets;
+create policy image_compression_assets_rename on public.image_compression_assets for update to authenticated using (private.has_workspace_permission(workspace_id,'use_image_compressor') and (created_by=auth.uid() or private.has_workspace_permission(workspace_id,'manage_staff') or private.has_workspace_permission(workspace_id,'manage_settings'))) with check (private.has_workspace_permission(workspace_id,'use_image_compressor') and (created_by=auth.uid() or private.has_workspace_permission(workspace_id,'manage_staff') or private.has_workspace_permission(workspace_id,'manage_settings')));
+create or replace function public.ai_chat_approved_absences(p_workspace uuid,p_user uuid,p_start date,p_end date) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,pg_temp as $$
+declare v jsonb;
+begin
+ if not exists(select 1 from public.workspace_members where workspace_id=p_workspace and user_id=p_user and active) then raise exception 'Miembro activo requerido' using errcode='42501';end if;
+ if p_start is null or p_end is null or p_end<p_start or p_end-p_start>6 then raise exception 'Periodo inválido';end if;
+ select coalesce(jsonb_agg(to_jsonb(x) order by x.start_date,x.name,x.end_date),'[]'::jsonb) into v from (
+ select distinct coalesce(nullif(btrim(p.full_name),''),'Integrante sin nombre') as name,(b->>'start_date')::date as start_date,(b->>'end_date')::date as end_date,nullif(b->>'return_date','')::date as return_date,vr.half_day_period
+ from public.vacation_requests vr join public.workspace_members wm on wm.workspace_id=vr.workspace_id and wm.user_id=vr.user_id and wm.active
+ join public.profiles p on p.id=vr.user_id
+ cross join lateral jsonb_array_elements(case when jsonb_array_length(vr.date_blocks)>0 then vr.date_blocks else jsonb_build_array(jsonb_build_object('start_date',vr.start_date,'end_date',vr.end_date,'return_date',vr.return_date)) end) b
+ where vr.workspace_id=p_workspace and vr.status='approved' and vr.start_date<=p_end and vr.end_date>=p_start and (b->>'start_date')::date<=p_end and (b->>'end_date')::date>=p_start
+ ) x;
+ return v;
+end $$;
+revoke all on function public.ai_chat_approved_absences(uuid,uuid,date,date) from public,anon,authenticated;
+grant execute on function public.ai_chat_approved_absences(uuid,uuid,date,date) to service_role;
+notify pgrst,'reload schema';
+commit;
+-- Historical Slack data was ingested before recipient verification. Quarantine, never delete automatically.
+begin;
+alter table public.ai_chat_slack_jobs add column if not exists channel_verified boolean not null default false;
+alter table public.ai_chat_turns add column if not exists slack_quarantined boolean not null default false;
+update public.ai_chat_turns t set slack_quarantined=true,cacheable=false from public.ai_chat_slack_jobs j where t.id=j.request_id and not j.channel_verified;
+update public.ai_chat_slack_jobs set status='failed',error='Evento histórico sin verificación del destinatario' where not channel_verified and status in ('pending','processing');
+drop policy if exists ai_chat_own_read on public.ai_chat_turns;
+create policy ai_chat_own_read on public.ai_chat_turns for select to authenticated using(not slack_quarantined and user_id=auth.uid() and private.is_workspace_member(workspace_id) and not exists(select 1 from jsonb_array_elements(sources) x where not exists(select 1 from public.knowledge_articles a where a.id=(x->>'article_id')::uuid and a.workspace_id=ai_chat_turns.workspace_id and a.status='published' and private.knowledge_audience_v27(a.workspace_id,a.access_rules))));
+notify pgrst,'reload schema';
+commit;

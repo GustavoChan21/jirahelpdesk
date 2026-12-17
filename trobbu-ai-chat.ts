@@ -9,7 +9,7 @@ const hex=(x:ArrayBuffer)=>Array.from(new Uint8Array(x),n=>n.toString(16).padSta
 const digest=async(s:string)=>hex(await crypto.subtle.digest('SHA-256',bytes(s)));
 const key=()=>env('Groq_IA_Key')||env('GROQ_API_KEY');
 const model=()=>['openai/gpt-oss-20b','openai/gpt-oss-120b'].includes(env('GROQ_MODEL_DEFAULT'))?env('GROQ_MODEL_DEFAULT'):'openai/gpt-oss-20b';
-const configured=()=>!!(env('SLACK_BOT_TOKEN')&&env('SLACK_SIGNING_SECRET')&&env('SLACK_TEAM_ID'));
+const configured=()=>!!(env('SLACK_BOT_TOKEN').startsWith('xoxb-')&&env('SLACK_SIGNING_SECRET')&&env('SLACK_TEAM_ID'));
 const appUrl=()=>env('APP_BASE_URL')||'https://jiratrobbu.vercel.app/';
 const publicClient=()=>createClient(env('SUPABASE_URL'),env('SUPABASE_ANON_KEY'),{auth:{persistSession:false,autoRefreshToken:false}});
 const admin=()=>createClient(env('SUPABASE_URL'),env('SUPABASE_SERVICE_ROLE_KEY'),{auth:{persistSession:false,autoRefreshToken:false}});
@@ -19,7 +19,7 @@ function retrieve(sources:any[],query:string){
  const terms=words(query);const out:any[]=[];
  for(const s of sources){const title=plain(s.title),body=plain(s.content),summary=plain(s.summary);if(!body&&!summary)continue;const chunks=body.match(/.{1,1400}(?:\s|$)|.{1,1400}/g)||[''];
  for(let i=0;i<chunks.length;i++){const t=words(title+' '+summary+' '+chunks[i]);let score=0;for(const w of terms)if(t.has(w))score+=1;out.push({...s,title,content:(summary?'Resumen: '+summary.slice(0,250)+'\n':'')+chunks[i],score,part:i+1});}}
- return out.sort((a,b)=>b.score-a.score).slice(0,4).map((s,i)=>({ref:String(i+1),article_id:s.article_id,version_id:s.version_id,version:s.version,title:s.title,published_at:s.published_at,part:s.part,content:s.content}));
+ return out.filter(s=>s.score>0).sort((a,b)=>b.score-a.score).slice(0,4).map((s,i)=>({ref:String(i+1),article_id:s.article_id,version_id:s.version_id,version:s.version,title:s.title,published_at:s.published_at,part:s.part,content:s.content}));
 }
 const noEvidence='No encontré información corporativa publicada y autorizada suficiente para responder esta pregunta.';
 class ChatError extends Error{status:number;retryAfter:number;constructor(msg:string,status=400,retryAfter=0){super(msg);this.status=status;this.retryAfter=retryAfter;}}
@@ -37,18 +37,18 @@ async function askGroq(question:string,history:any[],sources:any[],fetcher:typeo
  return {answer:parsed.answer.slice(0,8000),sources:sources.filter(s=>parsed.references.includes(s.ref)).map(({content,...s})=>s),origin:'groq'};
 }
 async function runChat(db:any,w:string,u:string,c:string,id:string,q:string){
- const ctx=await context(db,w,u),fingerprint=await digest('chat-v1|'+model()+'|'+ctx.hash);
+ const range=vacationWindow(q),ctx=range?{hash:'vacations',sources:[]}:await context(db,w,u),fingerprint=await digest('chat-v2|'+model()+'|'+ctx.hash);
  const begun=await checked(db.rpc('ai_chat_begin',{p_workspace:w,p_user:u,p_conversation:c,p_id:id,p_question:q}));
  if(begun.state==='busy')throw new ChatError('Hay otra consulta en procesamiento. Reintenta en unos segundos.',409);
- if(begun.state==='completed'){if(begun.row.source_hash!==fingerprint)throw new ChatError('Las fuentes cambiaron. Envía la pregunta como una nueva consulta.',409);return begun.row;}
+ if(begun.state==='completed'){if(begun.row.slack_quarantined)throw new ChatError('Consulta histórica de Slack no verificada.',403);if(range){const fresh=await vacationAnswer(db,w,u,range,q);return await checked(db.from('ai_chat_turns').update({...fresh,cacheable:false,source_hash:fingerprint}).eq('id',id).eq('workspace_id',w).eq('user_id',u).select('*').single());}if(begun.row.source_hash!==fingerprint)throw new ChatError('Las fuentes cambiaron. Envía la pregunta como una nueva consulta.',409);return begun.row;}
  const attempt=begun.attempt_id;
  try{
-  const previous=await checked(db.from('ai_chat_turns').select('question,answer,source_hash,origin').eq('workspace_id',w).eq('user_id',u).eq('conversation_id',c).eq('status','completed').neq('id',id).order('created_at',{ascending:false}).limit(6));
-  const history=(previous||[]).filter((r:any)=>r.source_hash===fingerprint).reverse().map((r:any)=>({question:r.question.slice(0,600),answer:String(r.answer||'').slice(0,900)})).slice(-3);
-  let result:any=null;
-  if(!previous?.length){const cache=await checked(db.from('ai_chat_turns').select('answer,sources').eq('workspace_id',w).eq('user_id',u).eq('question',q).eq('source_hash',fingerprint).eq('status','completed').eq('origin','groq').eq('cacheable',true).gte('finished_at',new Date(Date.now()-86400000).toISOString()).neq('conversation_id',c).order('finished_at',{ascending:false}).limit(1));if(cache?.length)result={...cache[0],origin:'bd'};}
+  const previous=await checked(db.from('ai_chat_turns').select('question,answer,source_hash,origin').eq('workspace_id',w).eq('user_id',u).eq('conversation_id',c).eq('status','completed').eq('slack_quarantined',false).neq('id',id).order('created_at',{ascending:false}).limit(6));
+  const history=(previous||[]).filter((r:any)=>r.source_hash===fingerprint&&r.origin!=='vacations').reverse().map((r:any)=>({question:r.question.slice(0,600),answer:String(r.answer||'').slice(0,900)})).slice(-3);
+  let result:any=range?await vacationAnswer(db,w,u,range,q):null;
+  if(!result&&!previous?.length){const cache=await checked(db.from('ai_chat_turns').select('answer,sources').eq('workspace_id',w).eq('user_id',u).eq('question',q).eq('source_hash',fingerprint).eq('status','completed').eq('origin','groq').eq('slack_quarantined',false).eq('cacheable',true).gte('finished_at',new Date(Date.now()-86400000).toISOString()).neq('conversation_id',c).order('finished_at',{ascending:false}).limit(1));if(cache?.length)result={...cache[0],origin:'bd'};}
   if(!result){const sources=retrieve(ctx.sources,q+' '+history.map((x:any)=>x.question).join(' '));if(!sources.length)result={answer:noEvidence,sources:[],origin:'no_evidence'};else{const reservation=await checked(db.rpc('ai_chat_reserve_inference',{p_model:model()}));if(!reservation)throw new ChatError('El asistente alcanzó su límite preventivo de consultas. Reintenta más tarde.',429);try{result=await askGroq(q,history,sources);}finally{await db.from('ai_chat_inference_calls').update({finished_at:new Date().toISOString()}).eq('id',reservation);}}}
-  const current=await context(db,w,u);if(current.hash!==ctx.hash)throw new ChatError('El conocimiento cambió durante la consulta. Reintenta.',409);
+  const current=range?ctx:await context(db,w,u);if(current.hash!==ctx.hash)throw new ChatError('El conocimiento cambió durante la consulta. Reintenta.',409);
   const row=await checked(db.from('ai_chat_turns').update({...result,cacheable:!previous?.length&&result.origin==='groq',source_hash:fingerprint,model:model(),status:'completed',finished_at:new Date().toISOString(),error:null}).eq('id',id).eq('attempt_id',attempt).eq('status','processing').select('*').single());return row;
  }catch(e){const err=e instanceof ChatError?e:new ChatError('No se pudo generar la respuesta. Reintenta.',503);await db.from('ai_chat_turns').update({status:'failed',error:err.message,finished_at:new Date().toISOString()}).eq('id',id).eq('attempt_id',attempt).eq('status','processing');throw err;}
 }
@@ -56,22 +56,46 @@ async function validSlack(raw:string,ts:string,sig:string,secret:string,now=Date
  if(!secret||!/^\d{10}$/.test(ts)||Math.abs(now/1000-Number(ts))>300||!/^v0=[a-f0-9]{64}$/.test(sig))return false;
  const k=await crypto.subtle.importKey('raw',bytes(secret),{name:'HMAC',hash:'SHA-256'},false,['verify']);const expected=Uint8Array.from(sig.slice(3).match(/../g)!,x=>parseInt(x,16));return crypto.subtle.verify('HMAC',k,expected,bytes('v0:'+ts+':'+raw));
 }
+async function isBotDM(channel:string,user:string){
+ if(!/^D[A-Z0-9]+$/.test(channel)||!user)return false;
+ const r=await fetch('https://slack.com/api/conversations.info?channel='+encodeURIComponent(channel),{headers:{Authorization:'Bearer '+env('SLACK_BOT_TOKEN')},signal:AbortSignal.timeout(1800)});
+ if(r.status===429||r.status>=500)throw new ChatError('No se pudo verificar el destinatario de Slack.',503);
+ const d=await r.json();if(!d.ok){if(['channel_not_found','not_in_channel','access_denied'].includes(d.error))return false;throw new ChatError('No se pudo verificar el canal directo de Slack.',503);}
+ return d.channel?.id===channel&&d.channel?.is_im===true&&d.channel?.user===user&&!d.channel?.is_ext_shared;
+}
+function vacationWindow(question:string,now=new Date()){
+ const q=question.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+ if(!/\b(vacaciones|libr[ea]s?|libret[ao]s?|ausentes?|descansos?|fuera|vacation|off|away|leave|pto|out of office)\b/.test(q)||!(/\b(hoy|manana|semana|today|tomorrow|week|quien(?:es)?|who)\b/.test(q)))return null;
+ if(/\b(aprobar|solicitar|cancelar|politica|procedimiento|saldo|cuantos dias|request|policy|approve|balance)\b/.test(q))return null;
+ const day=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Merida',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
+ const d=new Date(day+'T12:00:00Z');const shift=(n:number)=>{const t=new Date(d);t.setUTCDate(t.getUTCDate()+n);return t.toISOString().slice(0,10);};
+ if(/\b(semana|week)\b/.test(q)){const offset=(d.getUTCDay()+6)%7;const next=/proxima|siguiente|next week/.test(q)?7:0;return {start:shift(next-offset),end:shift(next-offset+6)};}
+ const delta=/\b(manana|tomorrow)\b/.test(q)?1:0;return {start:shift(delta),end:shift(delta)};
+}
+async function vacationAnswer(db:any,w:string,u:string,range:{start:string,end:string},question:string){
+ const rows=await checked(db.rpc('ai_chat_approved_absences',{p_workspace:w,p_user:u,p_start:range.start,p_end:range.end}));
+ const en=/\b(who|today|tomorrow|week|vacation|away|leave)\b/i.test(question);const fmt=(x:string)=>new Intl.DateTimeFormat(en?'en-US':'es-MX',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'}).format(new Date(x+'T12:00:00Z'));
+ const lines=(rows||[]).map((r:any)=>'- '+r.name+': '+(en?'away ':'libre ')+fmt(r.start_date)+(r.end_date!==r.start_date?' – '+fmt(r.end_date):'')+(r.half_day_period?(en?(r.half_day_period==='first_half'?' (first half of day)':' (second half of day)'):(r.half_day_period==='first_half'?' (primera mitad del día)':' (segunda mitad del día)')):'')+(r.return_date?(en?'. Returns ':'. Se reincorpora el ')+fmt(r.return_date):en?'. Return date not recorded.':'. Fecha de reincorporación no registrada.'));
+ return {answer:(en?'Approved absences: ':'Ausencias aprobadas: ')+fmt(range.start)+(range.start!==range.end?' – '+fmt(range.end):'')+'\n\n'+(lines.length?lines.join('\n'):en?'No approved absences for this period.':'No hay ausencias aprobadas para este periodo.')+'\n\n'+(en?'Source: Vacations module.':'Fuente: módulo de Vacaciones.'),sources:[],origin:'vacations'};
+}
 async function slackEvent(req:Request,db:any){
  if(!configured())return json({error:'Slack todavía no está configurado.'},503);
  const raw=await req.text();if(raw.length>100000||!await validSlack(raw,req.headers.get('x-slack-request-timestamp')||'',req.headers.get('x-slack-signature')||'',env('SLACK_SIGNING_SECRET')))return json({error:'Firma inválida'},401);
  const b=JSON.parse(raw);if(b.type==='url_verification')return json({challenge:b.challenge});
  if(b.team_id!==env('SLACK_TEAM_ID'))return json({error:'Workspace de Slack no autorizado'},403);
  const e=b.event;if(b.type!=='event_callback'||e?.type!=='message'||e.channel_type!=='im'||e.bot_id||e.app_id||e.subtype||!e.user||!e.channel||!e.ts||!b.event_id||typeof e.text!=='string'||!e.text.trim())return json({ok:true,ignored:true});
+ if(!b.authorizations?.some((a:any)=>a.is_bot===true)||!await isBotDM(e.channel,e.user))return json({ok:true,ignored:true});
  let text=e.text.trim();if(text.length>3000)return json({ok:true,ignored:true});
  if(/^vincular-hash\s/i.test(text))return json({ok:true,ignored:true});const pair=text.match(/^vincular\s+([a-f0-9]{32})$/i);if(pair)text='vincular-hash '+await digest(pair[1].toLowerCase());
- const {error}=await db.from('ai_chat_slack_jobs').upsert({event_id:b.event_id,team_id:b.team_id,slack_user:e.user,channel_id:e.channel,message_ts:e.ts,thread_ts:e.thread_ts||e.ts,question:text},{onConflict:'event_id',ignoreDuplicates:true});if(error)return json({error:'No se pudo guardar el evento'},503);return json({ok:true});
+ const {error}=await db.from('ai_chat_slack_jobs').upsert({event_id:b.event_id,team_id:b.team_id,slack_user:e.user,channel_id:e.channel,message_ts:e.ts,thread_ts:e.thread_ts||e.ts,question:text,channel_verified:true},{onConflict:'event_id',ignoreDuplicates:true});if(error)return json({error:'No se pudo guardar el evento'},503);return json({ok:true});
 }
 async function processSlack(db:any){
  if(!configured())return {processed:0};const jobs=await checked(db.rpc('ai_chat_claim_slack'));if(!jobs?.length)return {processed:0};const j=jobs[0];
  const patch=async(x:any)=>checked(db.from('ai_chat_slack_jobs').update(x).eq('event_id',j.event_id).eq('attempts',j.attempts).eq('status','processing').select('event_id').single());
  try{
-  if(j.team_id!==env('SLACK_TEAM_ID'))throw new ChatError('Workspace no autorizado',403);
+  if(!j.channel_verified||j.team_id!==env('SLACK_TEAM_ID')||!await isBotDM(j.channel_id,j.slack_user))throw new ChatError('Workspace no autorizado',403);
   let reply=j.reply_text,replyHash=j.reply_hash,w=j.workspace_id,u=j.user_id;
+  if(vacationWindow(j.question))reply=null;
   if(!reply){
    const pair=j.question.match(/^vincular-hash\s+([a-f0-9]{64})$/i);
    if(pair){const ok=await checked(db.rpc('ai_chat_link_slack',{p_hash:pair[1].toLowerCase(),p_team:j.team_id,p_slack_user:j.slack_user}));reply=ok?'Tu cuenta de Jira quedó vinculada. Ya puedes consultar TROBBU AI.':'Código inválido, vencido o cuenta ya vinculada. Genera otro desde Jira.';}
@@ -84,7 +108,7 @@ async function processSlack(db:any){
    }
    await patch({reply_text:reply,reply_hash:replyHash,workspace_id:w,user_id:u,question:pair?'[Código de vinculación procesado]':j.question});
   }
-  if(w&&u){const link=await checked(db.from('ai_chat_slack_links').select('user_id').eq('team_id',j.team_id).eq('slack_user',j.slack_user).eq('workspace_id',w).eq('user_id',u).maybeSingle());if(!link)throw new ChatError('Vinculación revocada',403);const current=await context(db,w,u);if(replyHash&&replyHash!==await digest('chat-v1|'+model()+'|'+current.hash))reply='Las fuentes cambiaron. Realiza una nueva consulta desde Jira.';}
+  if(w&&u){const link=await checked(db.from('ai_chat_slack_links').select('user_id').eq('team_id',j.team_id).eq('slack_user',j.slack_user).eq('workspace_id',w).eq('user_id',u).maybeSingle());if(!link)throw new ChatError('Vinculación revocada',403);const current=vacationWindow(j.question)?{hash:'vacations'}:await context(db,w,u);if(replyHash&&replyHash!==await digest('chat-v2|'+model()+'|'+current.hash))reply='Las fuentes cambiaron. Realiza una nueva consulta desde Jira.';}
   // Slack does not guarantee exactly-once posting after an ambiguous network failure.
   let r:Response;try{r=await fetch('https://slack.com/api/chat.postMessage',{method:'POST',signal:AbortSignal.timeout(12000),headers:{Authorization:'Bearer '+env('SLACK_BOT_TOKEN'),'Content-Type':'application/json'},body:JSON.stringify({channel:j.channel_id,thread_ts:j.thread_ts,text:reply,unfurl_links:false,unfurl_media:false,mrkdwn:false})});}catch{await patch({status:'failed',error:'Entrega a Slack no confirmada; revisar antes de reenviar.'});return {processed:0,delivery_uncertain:true};}
   let d:any;try{d=await r.json();}catch{if(r.ok){await patch({status:'failed',error:'Entrega a Slack no confirmada; revisar antes de reenviar.'});return {processed:0,delivery_uncertain:true};}throw new ChatError('Slack no confirmó la entrega.',r.status===429?429:503,Number(r.headers.get('retry-after')||0)||0);}if(!r.ok||!d.ok)throw new ChatError('Slack no confirmó la entrega.',r.status===429?429:503,Number(r.headers.get('retry-after')||0)||0);
