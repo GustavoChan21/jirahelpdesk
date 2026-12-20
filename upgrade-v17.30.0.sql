@@ -774,7 +774,7 @@ notify pgrst,'reload schema';
 commit;
 
 
--- v17.30.59 — emoji, sticker and GIF comment reactions. No changes to existing comment rows.
+-- v17.30.58 — emoji, sticker and GIF comment reactions. No changes to existing comment rows.
 
 create unique index if not exists ticket_comments_thread_scope_uidx on public.ticket_comments(id,ticket_id);
 create table if not exists public.ticket_comment_reactions (
@@ -864,13 +864,418 @@ create index if not exists ticket_comment_reactions_fk_idx on public.ticket_comm
 create index if not exists sprint_comment_reactions_fk_idx on public.sprint_comment_reactions(comment_id,parent_id);
 create index if not exists helpdesk_comment_reactions_fk_idx on public.helpdesk_comment_reactions(comment_id,parent_id);
 
--- v17.30.59 GIPHY identifiers (same scope as existing reaction policies)
-do $$ declare t text; n text; d text; begin
-foreach t in array array['ticket','sprint','helpdesk'] loop
-n:=t||'_comment_reactions_catalog_check';
-select pg_get_constraintdef(oid) into d from pg_constraint where conrelid=to_regclass('public.'||t||'_comment_reactions') and conname=n;
-if d is not null and position('giphy-gif' in d)=0 then
-execute format('alter table public.%I drop constraint %I',t||'_comment_reactions',n);
-execute format('alter table public.%I add constraint %I check (%s or (kind in (''giphy-gif'',''giphy-sticker'') and reaction_key ~ ''^[A-Za-z0-9_-]{1,80}$''))',t||'_comment_reactions',n,substring(d from 7));
-end if; end loop; end $$;
+
+-- v17.30.59 — external GIPHY IDs only; local catalog and existing RLS remain unchanged.
+alter table public.ticket_comment_reactions drop constraint if exists ticket_comment_reactions_catalog_check;
+alter table public.ticket_comment_reactions add constraint ticket_comment_reactions_catalog_check check (
+    (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea')) or
+    (kind in ('giphy-gif','giphy-sticker') and reaction_key ~ '^[A-Za-z0-9_-]{1,80}$')
+);
+alter table public.sprint_comment_reactions drop constraint if exists sprint_comment_reactions_catalog_check;
+alter table public.sprint_comment_reactions add constraint sprint_comment_reactions_catalog_check check (
+    (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea')) or
+    (kind in ('giphy-gif','giphy-sticker') and reaction_key ~ '^[A-Za-z0-9_-]{1,80}$')
+);
+alter table public.helpdesk_comment_reactions drop constraint if exists helpdesk_comment_reactions_catalog_check;
+alter table public.helpdesk_comment_reactions add constraint helpdesk_comment_reactions_catalog_check check (
+    (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea')) or
+    (kind in ('giphy-gif','giphy-sticker') and reaction_key ~ '^[A-Za-z0-9_-]{1,80}$')
+);
 notify pgrst,'reload schema';
+
+
+-- v17.30.60 — compact reactions, Unicode 17 emoji and notification delivery.
+alter table public.ticket_comment_reactions drop constraint if exists ticket_comment_reactions_catalog_check;
+alter table public.ticket_comment_reactions add constraint ticket_comment_reactions_catalog_check CHECK ((((kind = 'emoji'::text) AND (reaction_key = ANY (ARRAY['👍'::text, '❤️'::text, '😂'::text, '🎉'::text, '👀'::text, '✅'::text, '🙌'::text, '🔥'::text, '👏'::text, '🙏'::text, '💯'::text, '🚀'::text, '👎'::text, '🤝'::text, '💪'::text, '🤔'::text, '✋'::text, '🫶'::text, '👌'::text, '✌️'::text, '🤞'::text, '🤙'::text, '🙋'::text, '👋'::text, '😀'::text, '😃'::text, '😄'::text, '😁'::text, '😆'::text, '😅'::text, '🤣'::text, '🙂'::text, '🙃'::text, '😉'::text, '😊'::text, '😇'::text, '🥰'::text, '😍'::text, '🤩'::text, '😘'::text, '😋'::text, '😜'::text, '🤪'::text, '🤗'::text, '🤭'::text, '🤫'::text, '🫡'::text, '😎'::text, '🤓'::text, '🧐'::text, '😐'::text, '😑'::text, '🙄'::text, '😬'::text, '😮'::text, '😯'::text, '😲'::text, '😳'::text, '🥺'::text, '😢'::text, '😭'::text, '😤'::text, '😡'::text, '😴'::text, '🤯'::text, '😱'::text, '🥳'::text, '🤖'::text, '💙'::text, '💚'::text, '💛'::text, '💜'::text, '🧡'::text, '🩷'::text, '⭐'::text, '🌟'::text, '✨'::text, '💥'::text, '⚡'::text, '❌'::text, '⚠️'::text, '❗'::text, '❓'::text, '‼️'::text, '🔴'::text, '🟡'::text, '🟢'::text, '🔵'::text, '💡'::text, '📌'::text, '📍'::text, '🎯'::text, '🏆'::text, '📝'::text, '📋'::text, '📎'::text, '📂'::text, '🔍'::text, '🔧'::text, '🛠️'::text, '🐛'::text, '💻'::text, '📱'::text, '📊'::text, '📈'::text, '🧪'::text, '🔒'::text, '🔓'::text, '🔔'::text, '⏳'::text, '⏰'::text, '📅'::text, '🗓️'::text, '☕'::text, '🍕'::text, '🍰'::text, '🌴'::text, '🏖️'::text, '🌞'::text, '🌈'::text, '🎁'::text, '🎈'::text, '🎊'::text, '🐾'::text, '🐶'::text, '🐱'::text, '🇲🇽'::text, '🫪'::text]))) OR ((kind = ANY (ARRAY['sticker'::text, 'gif'::text])) AND (reaction_key = ANY (ARRAY['done'::text, 'thanks'::text, 'great'::text, 'go'::text, 'review'::text, 'clap'::text, 'coffee'::text, 'idea'::text]))) OR ((kind = ANY (ARRAY['giphy-gif'::text, 'giphy-sticker'::text])) AND (reaction_key ~ '^[A-Za-z0-9_-]{1,80}$'::text))));
+alter table public.sprint_comment_reactions drop constraint if exists sprint_comment_reactions_catalog_check;
+alter table public.sprint_comment_reactions add constraint sprint_comment_reactions_catalog_check CHECK ((((kind = 'emoji'::text) AND (reaction_key = ANY (ARRAY['👍'::text, '❤️'::text, '😂'::text, '🎉'::text, '👀'::text, '✅'::text, '🙌'::text, '🔥'::text, '👏'::text, '🙏'::text, '💯'::text, '🚀'::text, '👎'::text, '🤝'::text, '💪'::text, '🤔'::text, '✋'::text, '🫶'::text, '👌'::text, '✌️'::text, '🤞'::text, '🤙'::text, '🙋'::text, '👋'::text, '😀'::text, '😃'::text, '😄'::text, '😁'::text, '😆'::text, '😅'::text, '🤣'::text, '🙂'::text, '🙃'::text, '😉'::text, '😊'::text, '😇'::text, '🥰'::text, '😍'::text, '🤩'::text, '😘'::text, '😋'::text, '😜'::text, '🤪'::text, '🤗'::text, '🤭'::text, '🤫'::text, '🫡'::text, '😎'::text, '🤓'::text, '🧐'::text, '😐'::text, '😑'::text, '🙄'::text, '😬'::text, '😮'::text, '😯'::text, '😲'::text, '😳'::text, '🥺'::text, '😢'::text, '😭'::text, '😤'::text, '😡'::text, '😴'::text, '🤯'::text, '😱'::text, '🥳'::text, '🤖'::text, '💙'::text, '💚'::text, '💛'::text, '💜'::text, '🧡'::text, '🩷'::text, '⭐'::text, '🌟'::text, '✨'::text, '💥'::text, '⚡'::text, '❌'::text, '⚠️'::text, '❗'::text, '❓'::text, '‼️'::text, '🔴'::text, '🟡'::text, '🟢'::text, '🔵'::text, '💡'::text, '📌'::text, '📍'::text, '🎯'::text, '🏆'::text, '📝'::text, '📋'::text, '📎'::text, '📂'::text, '🔍'::text, '🔧'::text, '🛠️'::text, '🐛'::text, '💻'::text, '📱'::text, '📊'::text, '📈'::text, '🧪'::text, '🔒'::text, '🔓'::text, '🔔'::text, '⏳'::text, '⏰'::text, '📅'::text, '🗓️'::text, '☕'::text, '🍕'::text, '🍰'::text, '🌴'::text, '🏖️'::text, '🌞'::text, '🌈'::text, '🎁'::text, '🎈'::text, '🎊'::text, '🐾'::text, '🐶'::text, '🐱'::text, '🇲🇽'::text, '🫪'::text]))) OR ((kind = ANY (ARRAY['sticker'::text, 'gif'::text])) AND (reaction_key = ANY (ARRAY['done'::text, 'thanks'::text, 'great'::text, 'go'::text, 'review'::text, 'clap'::text, 'coffee'::text, 'idea'::text]))) OR ((kind = ANY (ARRAY['giphy-gif'::text, 'giphy-sticker'::text])) AND (reaction_key ~ '^[A-Za-z0-9_-]{1,80}$'::text))));
+alter table public.helpdesk_comment_reactions drop constraint if exists helpdesk_comment_reactions_catalog_check;
+alter table public.helpdesk_comment_reactions add constraint helpdesk_comment_reactions_catalog_check CHECK ((((kind = 'emoji'::text) AND (reaction_key = ANY (ARRAY['👍'::text, '❤️'::text, '😂'::text, '🎉'::text, '👀'::text, '✅'::text, '🙌'::text, '🔥'::text, '👏'::text, '🙏'::text, '💯'::text, '🚀'::text, '👎'::text, '🤝'::text, '💪'::text, '🤔'::text, '✋'::text, '🫶'::text, '👌'::text, '✌️'::text, '🤞'::text, '🤙'::text, '🙋'::text, '👋'::text, '😀'::text, '😃'::text, '😄'::text, '😁'::text, '😆'::text, '😅'::text, '🤣'::text, '🙂'::text, '🙃'::text, '😉'::text, '😊'::text, '😇'::text, '🥰'::text, '😍'::text, '🤩'::text, '😘'::text, '😋'::text, '😜'::text, '🤪'::text, '🤗'::text, '🤭'::text, '🤫'::text, '🫡'::text, '😎'::text, '🤓'::text, '🧐'::text, '😐'::text, '😑'::text, '🙄'::text, '😬'::text, '😮'::text, '😯'::text, '😲'::text, '😳'::text, '🥺'::text, '😢'::text, '😭'::text, '😤'::text, '😡'::text, '😴'::text, '🤯'::text, '😱'::text, '🥳'::text, '🤖'::text, '💙'::text, '💚'::text, '💛'::text, '💜'::text, '🧡'::text, '🩷'::text, '⭐'::text, '🌟'::text, '✨'::text, '💥'::text, '⚡'::text, '❌'::text, '⚠️'::text, '❗'::text, '❓'::text, '‼️'::text, '🔴'::text, '🟡'::text, '🟢'::text, '🔵'::text, '💡'::text, '📌'::text, '📍'::text, '🎯'::text, '🏆'::text, '📝'::text, '📋'::text, '📎'::text, '📂'::text, '🔍'::text, '🔧'::text, '🛠️'::text, '🐛'::text, '💻'::text, '📱'::text, '📊'::text, '📈'::text, '🧪'::text, '🔒'::text, '🔓'::text, '🔔'::text, '⏳'::text, '⏰'::text, '📅'::text, '🗓️'::text, '☕'::text, '🍕'::text, '🍰'::text, '🌴'::text, '🏖️'::text, '🌞'::text, '🌈'::text, '🎁'::text, '🎈'::text, '🎊'::text, '🐾'::text, '🐶'::text, '🐱'::text, '🇲🇽'::text, '🫪'::text]))) OR ((kind = ANY (ARRAY['sticker'::text, 'gif'::text])) AND (reaction_key = ANY (ARRAY['done'::text, 'thanks'::text, 'great'::text, 'go'::text, 'review'::text, 'clap'::text, 'coffee'::text, 'idea'::text]))) OR ((kind = ANY (ARRAY['giphy-gif'::text, 'giphy-sticker'::text])) AND (reaction_key ~ '^[A-Za-z0-9_-]{1,80}$'::text))));
+CREATE OR REPLACE FUNCTION private.notify_helpdesk_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_req public.helpdesk_tickets%rowtype;
+  v_user uuid;
+  v_parent_author uuid;
+  v_email_user uuid;
+  v_direction text;
+  v_author_name text;
+  v_author_email text;
+begin
+  select * into v_req
+  from public.helpdesk_tickets
+  where id=new.helpdesk_ticket_id;
+
+  if not found then return new; end if;
+
+  select coalesce(nullif(new.author_name,''),p.full_name,'Usuario'),
+         coalesce(nullif(new.author_email,''),p.email)
+  into v_author_name,v_author_email
+  from public.profiles p
+  where p.id=new.author_id;
+
+  v_author_name:=coalesce(v_author_name,nullif(new.author_name,''),'Usuario');
+  v_author_email:=coalesce(v_author_email,nullif(new.author_email,''));
+
+  if new.author_id is not distinct from v_req.requester_user_id then
+    v_direction:='requester_to_team';
+    v_email_user:=v_req.assigned_to;
+
+    if v_email_user is null then
+      select wm.user_id
+      into v_email_user
+      from public.workspace_members wm
+      where wm.workspace_id=v_req.workspace_id
+        and wm.active=true
+        and private.member_has_permission(v_req.workspace_id,wm.user_id,'manage_helpdesk')
+        and wm.user_id is distinct from new.author_id
+      order by wm.joined_at nulls last,wm.user_id
+      limit 1;
+    end if;
+  else
+    v_direction:='team_to_requester';
+    v_email_user:=v_req.requester_user_id;
+  end if;
+
+  select author_id into v_parent_author from public.helpdesk_comments where id=new.parent_comment_id and helpdesk_ticket_id=new.helpdesk_ticket_id;
+  for v_user in
+    select distinct x.user_id
+    from (
+      select v_req.requester_user_id user_id
+      union
+      select v_req.assigned_to
+      union
+      select v_parent_author
+      union
+      select wm.user_id
+      from public.workspace_members wm
+      where wm.workspace_id=v_req.workspace_id
+        and wm.active=true
+        and private.member_has_permission(v_req.workspace_id,wm.user_id,'manage_helpdesk')
+    ) x
+    where x.user_id is not null
+      and x.user_id is distinct from new.author_id
+  loop
+    perform private.emit_notification(
+      v_req.workspace_id,
+      v_user,
+      'helpdesk_comment',
+      'helpdesk',
+      v_req.ticket_key||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),
+      left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object(
+        'entity_type','helpdesk',
+        'entity_id',v_req.id,
+        'helpdesk_key',v_req.ticket_key,
+        'subject',v_req.subject,
+        'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),
+        'comment_id',new.id,
+        'comment_preview',left(coalesce(new.body,''),360),
+        'comment_direction',v_direction,
+        'comment_author_name',v_author_name,
+        'comment_author_email',v_author_email,
+        'requester_user_id',v_req.requester_user_id,
+        'assigned_to',v_req.assigned_to
+      ),
+      new.author_id,
+      null,
+      v_req.id,
+      'helpdesk:'||v_req.id||':comment:'||new.id||':'||v_user,
+      v_user is not distinct from v_email_user
+    );
+  end loop;
+
+  return new;
+end
+$function$;
+CREATE OR REPLACE FUNCTION private.notify_sprint_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare v_sprint public.sprints%rowtype;v_user uuid; v_parent_author uuid;
+begin
+  select * into v_sprint from public.sprints where id=new.sprint_id;if not found then return new;end if;
+  select author_id into v_parent_author from public.sprint_comments where id=new.parent_comment_id and sprint_id=new.sprint_id;
+  for v_user in
+    select distinct x.uid from (
+      select wm.user_id uid from public.workspace_members wm where wm.workspace_id=v_sprint.workspace_id and wm.active=true and private.member_has_permission(v_sprint.workspace_id,wm.user_id,'manage_sprints')
+      union select t.reporter_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select t.dev_owner_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select t.qa_owner_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select v_parent_author
+    ) x where x.uid is not null and x.uid is distinct from new.author_id
+  loop
+    perform private.emit_notification(v_sprint.workspace_id,v_user,'sprint_comment','sprints',v_sprint.name||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object('entity_type','sprint','entity_id',v_sprint.id,'sprint_name',v_sprint.name,'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),'comment_id',new.id,'comment_preview',left(coalesce(new.body,''),180)),new.author_id,null,null,'sprint:'||v_sprint.id||':comment:'||new.id||':'||v_user,true);
+  end loop;
+  return new;
+end $function$;
+CREATE OR REPLACE FUNCTION private.notify_ticket_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare v_ticket public.tickets%rowtype; v_user uuid; v_parent_author uuid;
+begin
+  select * into v_ticket from public.tickets where id=new.ticket_id;if not found then return new;end if;
+  select author_id into v_parent_author from public.ticket_comments where id=new.parent_comment_id and ticket_id=new.ticket_id;
+  for v_user in select distinct x.uid from (values(v_ticket.reporter_id),(v_ticket.dev_owner_id),(v_ticket.qa_owner_id),(v_parent_author)) x(uid)
+    where x.uid is not null and x.uid is distinct from new.author_id
+  loop
+    perform private.emit_notification(v_ticket.workspace_id,v_user,'ticket_comment','tickets',
+      v_ticket.ticket_key||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object('entity_type','ticket','entity_id',v_ticket.id,'ticket_key',v_ticket.ticket_key,'ticket_title',v_ticket.title,'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),'comment_id',new.id,'comment_preview',left(coalesce(new.body,''),180)),
+      new.author_id,v_ticket.id,null,'ticket:'||v_ticket.id||':comment:'||new.id||':'||v_user,true);
+  end loop;
+  return new;
+end $function$;
+create or replace function private.notify_comment_reaction_created()
+returns trigger language plpgsql security definer set search_path='' as $$
+declare
+  v_workspace uuid; v_recipient uuid; v_key text; v_subject text; v_scope text; v_category text;
+  v_actor_name text; v_label text; v_meta jsonb;
+begin
+  if auth.uid() is not null and auth.uid() is distinct from new.user_id then return new; end if;
+  case tg_table_name
+    when 'ticket_comment_reactions' then
+      v_scope:='ticket'; v_category:='tickets';
+      select t.workspace_id,c.author_id,t.ticket_key,t.title into v_workspace,v_recipient,v_key,v_subject
+        from public.ticket_comments c join public.tickets t on t.id=c.ticket_id where c.id=new.comment_id and t.id=new.parent_id;
+    when 'sprint_comment_reactions' then
+      v_scope:='sprint'; v_category:='sprints';
+      select t.workspace_id,c.author_id,t.name,t.name into v_workspace,v_recipient,v_key,v_subject
+        from public.sprint_comments c join public.sprints t on t.id=c.sprint_id where c.id=new.comment_id and t.id=new.parent_id;
+    when 'helpdesk_comment_reactions' then
+      v_scope:='helpdesk'; v_category:='helpdesk';
+      select t.workspace_id,c.author_id,t.ticket_key,t.subject into v_workspace,v_recipient,v_key,v_subject
+        from public.helpdesk_comments c join public.helpdesk_tickets t on t.id=c.helpdesk_ticket_id where c.id=new.comment_id and t.id=new.parent_id;
+    else return new;
+  end case;
+  if v_workspace is null or v_recipient is null or v_recipient=new.user_id then return new; end if;
+  select coalesce(nullif(full_name,''),'Un usuario') into v_actor_name from public.profiles where id=new.user_id;
+  v_actor_name:=coalesce(v_actor_name,'Un usuario');
+  v_label:=case when new.kind='emoji' then new.reaction_key when new.kind in ('sticker','giphy-sticker') then 'un sticker' else 'un GIF' end;
+  v_meta:=jsonb_build_object('entity_type',v_scope,'entity_id',new.parent_id,'action','reaction','comment_id',new.comment_id,'reaction_kind',new.kind,'reaction_key',new.reaction_key,'actor_name',v_actor_name)
+     || case v_scope when 'ticket' then jsonb_build_object('ticket_key',v_key,'ticket_title',v_subject) when 'helpdesk' then jsonb_build_object('helpdesk_key',v_key,'subject',v_subject) else jsonb_build_object('sprint_name',v_key) end;
+  perform private.emit_notification(v_workspace,v_recipient,v_scope||'_reaction',v_category,
+    v_key||' · nueva reacción',v_actor_name||' reaccionó a tu comentario con '||v_label,v_meta,new.user_id,
+    case when v_scope='ticket' then new.parent_id else null end,case when v_scope='helpdesk' then new.parent_id else null end,
+    v_scope||':reaction:'||new.comment_id||':'||new.user_id||':'||new.kind||':'||md5(new.reaction_key),false);
+  return new;
+end $$;
+revoke all on function private.notify_comment_reaction_created() from public,anon,authenticated;
+drop trigger if exists trg_notify_comment_reaction_created on public.ticket_comment_reactions;
+create trigger trg_notify_comment_reaction_created after insert on public.ticket_comment_reactions for each row execute function private.notify_comment_reaction_created();
+drop trigger if exists trg_notify_comment_reaction_created on public.sprint_comment_reactions;
+create trigger trg_notify_comment_reaction_created after insert on public.sprint_comment_reactions for each row execute function private.notify_comment_reaction_created();
+drop trigger if exists trg_notify_comment_reaction_created on public.helpdesk_comment_reactions;
+create trigger trg_notify_comment_reaction_created after insert on public.helpdesk_comment_reactions for each row execute function private.notify_comment_reaction_created();
+notify pgrst,'reload schema';
+
+
+
+-- Restrict delivery to recipients who can still read the parent entity under current permissions.
+create or replace function private.can_receive_comment_event(p_scope text,p_parent uuid,p_user uuid)
+returns boolean language sql stable security definer set search_path='' as $$
+select case p_scope
+ when 'ticket' then exists(select 1 from public.tickets t join public.workspace_members w on w.workspace_id=t.workspace_id and w.user_id=p_user and w.active where t.id=p_parent and ((private.member_has_permission(t.workspace_id,p_user,'view_tickets') and private.member_has_product_access(t.workspace_id,p_user,t.product_id)) or exists(select 1 from public.ticket_mentions m where m.ticket_id=t.id and m.user_id=p_user and m.workspace_id=t.workspace_id)))
+ when 'sprint' then exists(select 1 from public.sprints t join public.workspace_members w on w.workspace_id=t.workspace_id and w.user_id=p_user and w.active where t.id=p_parent and private.member_has_permission(t.workspace_id,p_user,'view_dashboard'))
+ when 'helpdesk' then exists(select 1 from public.helpdesk_tickets t join public.workspace_members w on w.workspace_id=t.workspace_id and w.user_id=p_user and w.active where t.id=p_parent and (private.member_has_permission(t.workspace_id,p_user,'manage_helpdesk') or t.requester_user_id=p_user or t.assigned_to=p_user or exists(select 1 from public.helpdesk_mentions m where m.helpdesk_ticket_id=t.id and m.user_id=p_user and m.workspace_id=t.workspace_id)))
+ else false end;
+$$;
+revoke all on function private.can_receive_comment_event(text,uuid,uuid) from public,anon,authenticated;
+CREATE OR REPLACE FUNCTION private.notify_helpdesk_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_req public.helpdesk_tickets%rowtype;
+  v_user uuid;
+  v_parent_author uuid;
+  v_email_user uuid;
+  v_direction text;
+  v_author_name text;
+  v_author_email text;
+begin
+  select * into v_req
+  from public.helpdesk_tickets
+  where id=new.helpdesk_ticket_id;
+
+  if not found then return new; end if;
+
+  select coalesce(nullif(new.author_name,''),p.full_name,'Usuario'),
+         coalesce(nullif(new.author_email,''),p.email)
+  into v_author_name,v_author_email
+  from public.profiles p
+  where p.id=new.author_id;
+
+  v_author_name:=coalesce(v_author_name,nullif(new.author_name,''),'Usuario');
+  v_author_email:=coalesce(v_author_email,nullif(new.author_email,''));
+
+  if new.author_id is not distinct from v_req.requester_user_id then
+    v_direction:='requester_to_team';
+    v_email_user:=v_req.assigned_to;
+
+    if v_email_user is null then
+      select wm.user_id
+      into v_email_user
+      from public.workspace_members wm
+      where wm.workspace_id=v_req.workspace_id
+        and wm.active=true
+        and private.member_has_permission(v_req.workspace_id,wm.user_id,'manage_helpdesk')
+        and wm.user_id is distinct from new.author_id
+      order by wm.joined_at nulls last,wm.user_id
+      limit 1;
+    end if;
+  else
+    v_direction:='team_to_requester';
+    v_email_user:=v_req.requester_user_id;
+  end if;
+
+  select author_id into v_parent_author from public.helpdesk_comments where id=new.parent_comment_id and helpdesk_ticket_id=new.helpdesk_ticket_id;
+  for v_user in
+    select distinct x.user_id
+    from (
+      select v_req.requester_user_id user_id
+      union
+      select v_req.assigned_to
+      union
+      select v_parent_author
+      union
+      select wm.user_id
+      from public.workspace_members wm
+      where wm.workspace_id=v_req.workspace_id
+        and wm.active=true
+        and private.member_has_permission(v_req.workspace_id,wm.user_id,'manage_helpdesk')
+    ) x
+    where x.user_id is not null
+      and x.user_id is distinct from new.author_id
+  loop
+    if not private.can_receive_comment_event('helpdesk',v_req.id,v_user) then continue; end if;
+    perform private.emit_notification(
+      v_req.workspace_id,
+      v_user,
+      'helpdesk_comment',
+      'helpdesk',
+      v_req.ticket_key||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),
+      left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object(
+        'entity_type','helpdesk',
+        'entity_id',v_req.id,
+        'helpdesk_key',v_req.ticket_key,
+        'subject',v_req.subject,
+        'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),
+        'comment_id',new.id,
+        'comment_preview',left(coalesce(new.body,''),360),
+        'comment_direction',v_direction,
+        'comment_author_name',v_author_name,
+        'comment_author_email',v_author_email,
+        'requester_user_id',v_req.requester_user_id,
+        'assigned_to',v_req.assigned_to
+      ),
+      new.author_id,
+      null,
+      v_req.id,
+      'helpdesk:'||v_req.id||':comment:'||new.id||':'||v_user,
+      v_user is not distinct from v_email_user
+    );
+  end loop;
+
+  return new;
+end
+$function$;
+CREATE OR REPLACE FUNCTION private.notify_sprint_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare v_sprint public.sprints%rowtype;v_user uuid; v_parent_author uuid;
+begin
+  select * into v_sprint from public.sprints where id=new.sprint_id;if not found then return new;end if;
+  select author_id into v_parent_author from public.sprint_comments where id=new.parent_comment_id and sprint_id=new.sprint_id;
+  for v_user in
+    select distinct x.uid from (
+      select wm.user_id uid from public.workspace_members wm where wm.workspace_id=v_sprint.workspace_id and wm.active=true and private.member_has_permission(v_sprint.workspace_id,wm.user_id,'manage_sprints')
+      union select t.reporter_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select t.dev_owner_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select t.qa_owner_id from public.tickets t where t.sprint_id=v_sprint.id
+      union select v_parent_author
+    ) x where x.uid is not null and x.uid is distinct from new.author_id
+  loop
+    if not private.can_receive_comment_event('sprint',v_sprint.id,v_user) then continue; end if;
+    perform private.emit_notification(v_sprint.workspace_id,v_user,'sprint_comment','sprints',v_sprint.name||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object('entity_type','sprint','entity_id',v_sprint.id,'sprint_name',v_sprint.name,'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),'comment_id',new.id,'comment_preview',left(coalesce(new.body,''),180)),new.author_id,null,null,'sprint:'||v_sprint.id||':comment:'||new.id||':'||v_user,true);
+  end loop;
+  return new;
+end $function$;
+CREATE OR REPLACE FUNCTION private.notify_ticket_comment_created()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare v_ticket public.tickets%rowtype; v_user uuid; v_parent_author uuid;
+begin
+  select * into v_ticket from public.tickets where id=new.ticket_id;if not found then return new;end if;
+  select author_id into v_parent_author from public.ticket_comments where id=new.parent_comment_id and ticket_id=new.ticket_id;
+  for v_user in select distinct x.uid from (values(v_ticket.reporter_id),(v_ticket.dev_owner_id),(v_ticket.qa_owner_id),(v_parent_author)) x(uid)
+    where x.uid is not null and x.uid is distinct from new.author_id
+  loop
+    if not private.can_receive_comment_event('ticket',v_ticket.id,v_user) then continue; end if;
+    perform private.emit_notification(v_ticket.workspace_id,v_user,'ticket_comment','tickets',
+      v_ticket.ticket_key||(case when new.parent_comment_id is null then ' · nuevo comentario' when v_user=v_parent_author then ' · respondieron a tu comentario' else ' · nueva respuesta' end),left(coalesce(new.body,'Nuevo comentario'),180),
+      jsonb_build_object('entity_type','ticket','entity_id',v_ticket.id,'ticket_key',v_ticket.ticket_key,'ticket_title',v_ticket.title,'action',case when new.parent_comment_id is null then 'comment' else 'reply' end,'parent_comment_id',new.parent_comment_id,'direct_reply',coalesce(v_user=v_parent_author,false),'comment_id',new.id,'comment_preview',left(coalesce(new.body,''),180)),
+      new.author_id,v_ticket.id,null,'ticket:'||v_ticket.id||':comment:'||new.id||':'||v_user,true);
+  end loop;
+  return new;
+end $function$;
+create or replace function private.notify_comment_reaction_created()
+returns trigger language plpgsql security definer set search_path='' as $$
+declare
+  v_workspace uuid; v_recipient uuid; v_key text; v_subject text; v_scope text; v_category text;
+  v_actor_name text; v_label text; v_meta jsonb;
+begin
+  if auth.uid() is not null and auth.uid() is distinct from new.user_id then return new; end if;
+  case tg_table_name
+    when 'ticket_comment_reactions' then
+      v_scope:='ticket'; v_category:='tickets';
+      select t.workspace_id,c.author_id,t.ticket_key,t.title into v_workspace,v_recipient,v_key,v_subject
+        from public.ticket_comments c join public.tickets t on t.id=c.ticket_id where c.id=new.comment_id and t.id=new.parent_id;
+    when 'sprint_comment_reactions' then
+      v_scope:='sprint'; v_category:='sprints';
+      select t.workspace_id,c.author_id,t.name,t.name into v_workspace,v_recipient,v_key,v_subject
+        from public.sprint_comments c join public.sprints t on t.id=c.sprint_id where c.id=new.comment_id and t.id=new.parent_id;
+    when 'helpdesk_comment_reactions' then
+      v_scope:='helpdesk'; v_category:='helpdesk';
+      select t.workspace_id,c.author_id,t.ticket_key,t.subject into v_workspace,v_recipient,v_key,v_subject
+        from public.helpdesk_comments c join public.helpdesk_tickets t on t.id=c.helpdesk_ticket_id where c.id=new.comment_id and t.id=new.parent_id;
+    else return new;
+  end case;
+  if v_workspace is null or v_recipient is null or v_recipient=new.user_id then return new; end if;
+  if not private.can_receive_comment_event(v_scope,new.parent_id,v_recipient) then return new; end if;
+  select coalesce(nullif(full_name,''),'Un usuario') into v_actor_name from public.profiles where id=new.user_id;
+  v_actor_name:=coalesce(v_actor_name,'Un usuario');
+  v_label:=case when new.kind='emoji' then new.reaction_key when new.kind in ('sticker','giphy-sticker') then 'un sticker' else 'un GIF' end;
+  v_meta:=jsonb_build_object('entity_type',v_scope,'entity_id',new.parent_id,'action','reaction','comment_id',new.comment_id,'reaction_kind',new.kind,'reaction_key',new.reaction_key,'actor_name',v_actor_name)
+     || case v_scope when 'ticket' then jsonb_build_object('ticket_key',v_key,'ticket_title',v_subject) when 'helpdesk' then jsonb_build_object('helpdesk_key',v_key,'subject',v_subject) else jsonb_build_object('sprint_name',v_key) end;
+  perform private.emit_notification(v_workspace,v_recipient,v_scope||'_reaction',v_category,
+    v_key||' · nueva reacción',v_actor_name||' reaccionó a tu comentario con '||v_label,v_meta,new.user_id,
+    case when v_scope='ticket' then new.parent_id else null end,case when v_scope='helpdesk' then new.parent_id else null end,
+    v_scope||':reaction:'||new.comment_id||':'||new.user_id||':'||new.kind||':'||md5(new.reaction_key),false);
+  return new;
+end $$;
+revoke all on function private.notify_comment_reaction_created() from public,anon,authenticated;
+
