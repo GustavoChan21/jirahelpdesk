@@ -18976,3 +18976,94 @@ begin
 end $$;
 notify pgrst,'reload schema';
 commit;
+
+
+-- v17.30.58 — emoji, sticker and GIF comment reactions. No changes to existing comment rows.
+
+create unique index if not exists ticket_comments_thread_scope_uidx on public.ticket_comments(id,ticket_id);
+create table if not exists public.ticket_comment_reactions (
+    comment_id uuid not null,
+    parent_id uuid not null,
+    user_id uuid not null references auth.users(id) on delete cascade,
+    kind text not null,
+    reaction_key text not null,
+    created_at timestamptz not null default now(),
+    primary key(comment_id,user_id,kind,reaction_key),
+    foreign key(comment_id,parent_id) references public.ticket_comments(id,ticket_id) on delete cascade,
+    constraint ticket_comment_reactions_catalog_check check (
+        (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea'))
+    )
+);
+create index if not exists ticket_comment_reactions_parent_idx on public.ticket_comment_reactions(parent_id,comment_id);
+create index if not exists ticket_comment_reactions_user_idx on public.ticket_comment_reactions(user_id);
+alter table public.ticket_comment_reactions enable row level security;
+revoke all on public.ticket_comment_reactions from public,anon,authenticated;
+grant select,insert,delete on public.ticket_comment_reactions to authenticated;
+drop policy if exists ticket_comment_reactions_select on public.ticket_comment_reactions;
+create policy ticket_comment_reactions_select on public.ticket_comment_reactions for select to authenticated using (exists (select 1 from public.ticket_comments c where c.id=ticket_comment_reactions.comment_id and c.ticket_id=ticket_comment_reactions.parent_id));
+drop policy if exists ticket_comment_reactions_insert on public.ticket_comment_reactions;
+create policy ticket_comment_reactions_insert on public.ticket_comment_reactions for insert to authenticated with check (user_id=(select auth.uid()) and exists (select 1 from public.ticket_comments c join public.tickets p on p.id=c.ticket_id where c.id=ticket_comment_reactions.comment_id and c.ticket_id=ticket_comment_reactions.parent_id and ((private.has_workspace_permission(p.workspace_id,'edit_tickets') and private.has_product_access(p.workspace_id,p.product_id)) or private.is_ticket_mentioned(p.id))));
+drop policy if exists ticket_comment_reactions_delete on public.ticket_comment_reactions;
+create policy ticket_comment_reactions_delete on public.ticket_comment_reactions for delete to authenticated using (user_id=(select auth.uid()) and exists (select 1 from public.ticket_comments c where c.id=ticket_comment_reactions.comment_id and c.ticket_id=ticket_comment_reactions.parent_id));
+
+
+create unique index if not exists sprint_comments_thread_scope_uidx on public.sprint_comments(id,sprint_id);
+create table if not exists public.sprint_comment_reactions (
+    comment_id uuid not null,
+    parent_id uuid not null,
+    user_id uuid not null references auth.users(id) on delete cascade,
+    kind text not null,
+    reaction_key text not null,
+    created_at timestamptz not null default now(),
+    primary key(comment_id,user_id,kind,reaction_key),
+    foreign key(comment_id,parent_id) references public.sprint_comments(id,sprint_id) on delete cascade,
+    constraint sprint_comment_reactions_catalog_check check (
+        (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea'))
+    )
+);
+create index if not exists sprint_comment_reactions_parent_idx on public.sprint_comment_reactions(parent_id,comment_id);
+create index if not exists sprint_comment_reactions_user_idx on public.sprint_comment_reactions(user_id);
+alter table public.sprint_comment_reactions enable row level security;
+revoke all on public.sprint_comment_reactions from public,anon,authenticated;
+grant select,insert,delete on public.sprint_comment_reactions to authenticated;
+drop policy if exists sprint_comment_reactions_select on public.sprint_comment_reactions;
+create policy sprint_comment_reactions_select on public.sprint_comment_reactions for select to authenticated using (exists (select 1 from public.sprint_comments c where c.id=sprint_comment_reactions.comment_id and c.sprint_id=sprint_comment_reactions.parent_id));
+drop policy if exists sprint_comment_reactions_insert on public.sprint_comment_reactions;
+create policy sprint_comment_reactions_insert on public.sprint_comment_reactions for insert to authenticated with check (user_id=(select auth.uid()) and exists (select 1 from public.sprint_comments c join public.sprints p on p.id=c.sprint_id where c.id=sprint_comment_reactions.comment_id and c.sprint_id=sprint_comment_reactions.parent_id and (private.has_workspace_permission(p.workspace_id,'edit_tickets'))));
+drop policy if exists sprint_comment_reactions_delete on public.sprint_comment_reactions;
+create policy sprint_comment_reactions_delete on public.sprint_comment_reactions for delete to authenticated using (user_id=(select auth.uid()) and exists (select 1 from public.sprint_comments c where c.id=sprint_comment_reactions.comment_id and c.sprint_id=sprint_comment_reactions.parent_id));
+
+
+create unique index if not exists helpdesk_comments_thread_scope_uidx on public.helpdesk_comments(id,helpdesk_ticket_id);
+create table if not exists public.helpdesk_comment_reactions (
+    comment_id uuid not null,
+    parent_id uuid not null,
+    user_id uuid not null references auth.users(id) on delete cascade,
+    kind text not null,
+    reaction_key text not null,
+    created_at timestamptz not null default now(),
+    primary key(comment_id,user_id,kind,reaction_key),
+    foreign key(comment_id,parent_id) references public.helpdesk_comments(id,helpdesk_ticket_id) on delete cascade,
+    constraint helpdesk_comment_reactions_catalog_check check (
+        (kind='emoji' and reaction_key in ('👍','❤️','😂','🎉','👀','✅','🙌','🔥','👏','🙏','💯','🚀','👎','🤝','💪','🤔','✋','🫶','👌','✌️','🤞','🤙','🙋','👋','😀','😃','😄','😁','😆','😅','🤣','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😋','😜','🤪','🤗','🤭','🤫','🫡','😎','🤓','🧐','😐','😑','🙄','😬','😮','😯','😲','😳','🥺','😢','😭','😤','😡','😴','🤯','😱','🥳','🤖','💙','💚','💛','💜','🧡','🩷','⭐','🌟','✨','💥','⚡','❌','⚠️','❗','❓','‼️','🔴','🟡','🟢','🔵','💡','📌','📍','🎯','🏆','📝','📋','📎','📂','🔍','🔧','🛠️','🐛','💻','📱','📊','📈','🧪','🔒','🔓','🔔','⏳','⏰','📅','🗓️','☕','🍕','🍰','🌴','🏖️','🌞','🌈','🎁','🎈','🎊','🐾','🐶','🐱','🇲🇽')) or
+        (kind in ('sticker','gif') and reaction_key in ('done','thanks','great','go','review','clap','coffee','idea'))
+    )
+);
+create index if not exists helpdesk_comment_reactions_parent_idx on public.helpdesk_comment_reactions(parent_id,comment_id);
+create index if not exists helpdesk_comment_reactions_user_idx on public.helpdesk_comment_reactions(user_id);
+alter table public.helpdesk_comment_reactions enable row level security;
+revoke all on public.helpdesk_comment_reactions from public,anon,authenticated;
+grant select,insert,delete on public.helpdesk_comment_reactions to authenticated;
+drop policy if exists helpdesk_comment_reactions_select on public.helpdesk_comment_reactions;
+create policy helpdesk_comment_reactions_select on public.helpdesk_comment_reactions for select to authenticated using (exists (select 1 from public.helpdesk_comments c where c.id=helpdesk_comment_reactions.comment_id and c.helpdesk_ticket_id=helpdesk_comment_reactions.parent_id));
+drop policy if exists helpdesk_comment_reactions_insert on public.helpdesk_comment_reactions;
+create policy helpdesk_comment_reactions_insert on public.helpdesk_comment_reactions for insert to authenticated with check (user_id=(select auth.uid()) and exists (select 1 from public.helpdesk_comments c join public.helpdesk_tickets p on p.id=c.helpdesk_ticket_id where c.id=helpdesk_comment_reactions.comment_id and c.helpdesk_ticket_id=helpdesk_comment_reactions.parent_id and (private.is_workspace_member(p.workspace_id) and (private.has_workspace_permission(p.workspace_id,'manage_helpdesk') or p.requester_user_id=(select auth.uid()) or p.assigned_to=(select auth.uid()) or private.is_helpdesk_mentioned(p.id)))));
+drop policy if exists helpdesk_comment_reactions_delete on public.helpdesk_comment_reactions;
+create policy helpdesk_comment_reactions_delete on public.helpdesk_comment_reactions for delete to authenticated using (user_id=(select auth.uid()) and exists (select 1 from public.helpdesk_comments c where c.id=helpdesk_comment_reactions.comment_id and c.helpdesk_ticket_id=helpdesk_comment_reactions.parent_id));
+
+notify pgrst,'reload schema';
+create index if not exists ticket_comment_reactions_fk_idx on public.ticket_comment_reactions(comment_id,parent_id);
+create index if not exists sprint_comment_reactions_fk_idx on public.sprint_comment_reactions(comment_id,parent_id);
+create index if not exists helpdesk_comment_reactions_fk_idx on public.helpdesk_comment_reactions(comment_id,parent_id);
