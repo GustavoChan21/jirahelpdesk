@@ -18978,7 +18978,7 @@ notify pgrst,'reload schema';
 commit;
 
 
--- v17.30.58 — emoji, sticker and GIF comment reactions. No changes to existing comment rows.
+-- v17.30.59 — emoji, sticker and GIF comment reactions. No changes to existing comment rows.
 
 create unique index if not exists ticket_comments_thread_scope_uidx on public.ticket_comments(id,ticket_id);
 create table if not exists public.ticket_comment_reactions (
@@ -19067,3 +19067,14 @@ notify pgrst,'reload schema';
 create index if not exists ticket_comment_reactions_fk_idx on public.ticket_comment_reactions(comment_id,parent_id);
 create index if not exists sprint_comment_reactions_fk_idx on public.sprint_comment_reactions(comment_id,parent_id);
 create index if not exists helpdesk_comment_reactions_fk_idx on public.helpdesk_comment_reactions(comment_id,parent_id);
+
+-- v17.30.59 GIPHY identifiers (same scope as existing reaction policies)
+do $$ declare t text; n text; d text; begin
+foreach t in array array['ticket','sprint','helpdesk'] loop
+n:=t||'_comment_reactions_catalog_check';
+select pg_get_constraintdef(oid) into d from pg_constraint where conrelid=to_regclass('public.'||t||'_comment_reactions') and conname=n;
+if d is not null and position('giphy-gif' in d)=0 then
+execute format('alter table public.%I drop constraint %I',t||'_comment_reactions',n);
+execute format('alter table public.%I add constraint %I check (%s or (kind in (''giphy-gif'',''giphy-sticker'') and reaction_key ~ ''^[A-Za-z0-9_-]{1,80}$''))',t||'_comment_reactions',n,substring(d from 7));
+end if; end loop; end $$;
+notify pgrst,'reload schema';

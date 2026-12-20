@@ -46,6 +46,19 @@ Deno.serve(async(req:Request)=>{
     const token=(req.headers.get("Authorization")||"").replace("Bearer ","");
     if(!token)return new Response(JSON.stringify({error:"Unauthorized"}),{status:401,headers:jsonHeaders});
     const body=await req.json();
+    if(body?.action==='giphy_client_config'){
+      const respond=(v:any,status=200)=>new Response(JSON.stringify(v),{status,headers:{...jsonHeaders,'Cache-Control':'no-store, private','Vary':'Authorization','Pragma':'no-cache'}});
+      if(req.method!=='POST')return respond({error:'Method not allowed'},405);
+      const client=createClient(Deno.env.get('SUPABASE_URL')!,Deno.env.get('SUPABASE_ANON_KEY')!,{global:{headers:{Authorization:'Bearer '+token}},auth:{persistSession:false,autoRefreshToken:false}});
+      const {data:user,error:userError}=await client.auth.getUser(token);
+      if(userError||!user.user?.id)return respond({error:'Sesión inválida.'},401);
+      const {data:members,error:memberError}=await client.from('workspace_members').select('workspace_id').eq('user_id',user.user.id).eq('active',true).limit(1);
+      if(memberError||!members?.length)return respond({error:'Acceso no autorizado a GIPHY.'},403);
+      if(String(Deno.env.get('GIPHY_CLIENT_ENABLED')||'').trim().toLowerCase()!=='true')return respond({available:false,reason:'client_disabled'});
+      const key=String(Deno.env.get('GIPHY_KEY')||'').trim();
+      return key?respond({available:true,client_key:key}):respond({available:false,reason:'missing_key'});
+    }
+
     const workspaceId=String(body.workspace_id||"");
     const title=String(body.title||"").slice(0,500);
     const description=String(body.description||"").slice(0,6000);
