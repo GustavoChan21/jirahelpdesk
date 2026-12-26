@@ -1965,3 +1965,117 @@ revoke all on function private.training_source_allowed(uuid,uuid,text,uuid,jsonb
 notify pgrst,'reload schema';
 
 commit;
+
+
+begin;
+-- v17.30.65: granular training permissions, enforced on every RPC.
+create or replace function private.training_metadata_audience_v65(w uuid,u uuid,r jsonb) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select exists(select 1 from public.workspace_members m where m.workspace_id=w and m.user_id=u and m.active and (r->>'mode'='workspace' or (r->>'mode'='restricted' and (r->'users' ? u::text or r->'roles' ? m.role_id::text or r->'positions' ? m.job_title_id::text))))
+$$;
+revoke all on function private.training_metadata_audience_v65(uuid,uuid,jsonb) from public,anon,authenticated;
+
+create or replace function private.training_catalog(w uuid,u uuid)
+returns table(source_kind text,source_id uuid,version_id uuid,version_number integer,title text,resource_id uuid,active boolean,pages integer,minutes_override integer,target_seconds integer)
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ with sources as (
+ select 'article'::text kind,a.id sid,v.id vid,v.version_number vn,v.title title,coalesce(nullif(v.content,''),v.content_blocks::text) body,0::bigint size_bytes,a.access_rules rules,1+(select count(*)::int from jsonb_array_elements(v.content_blocks) b where b->>'type'='pagebreak') inferred_pages
+ from public.knowledge_articles a join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=w
+ where a.workspace_id=w and a.status='published' and v.status='published'
+ union all select 'document',d.id,d.version_id,d.version_number,d.title,d.extracted_text,d.size_bytes,d.access_rules,0 from public.knowledge_documents d where d.workspace_id=w and d.status='published' and d.processing_state='ready'
+ )
+ select s.kind,s.sid,s.vid,s.vn,s.title,r.id,coalesce(r.active,false),r.pages,r.minutes_override,
+ 60*coalesce(r.minutes_override,least(240,greatest(1,coalesce(r.pages,s.inferred_pages),ceil(cardinality(regexp_split_to_array(trim(regexp_replace(s.body,'<[^>]+>',' ','g')),'\s+'))/180.0)::int,case when length(trim(s.body))<100 then ceil(s.size_bytes/250000.0)::int else least(30,ceil(s.size_bytes/1000000.0)::int) end)))
+ from sources s join public.workspace_members m on m.workspace_id=w and m.user_id=u and m.active
+ left join public.training_resources r on r.workspace_id=w and r.source_kind=s.kind and r.source_id=s.sid
+ where ((private.member_has_permission(w,u,'view_training') and (private.member_has_permission(w,u,'manage_training_resources') or (coalesce(r.active,false) and private.member_has_permission(w,u,'manage_training_templates')))) or (coalesce(r.active,false) and private.training_assigned(w,u,r.id))) and (s.rules->>'mode'='workspace' or (s.rules->>'mode'='restricted' and (s.rules->'users' ? u::text or s.rules->'roles' ? m.role_id::text or s.rules->'positions' ? m.job_title_id::text)))
+$$;
+create or replace function public.training_config(p_workspace uuid,p_action text,p_payload jsonb) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); rid uuid; kind text; sid uuid; roleid uuid; posid uuid; ids uuid[]; begin
+ if u is null or not private.member_has_permission(p_workspace,u,'view_training') then raise exception 'Acceso denegado' using errcode='42501';end if;
+ if p_action='resource' and not private.member_has_permission(p_workspace,u,'manage_training_resources') then raise exception 'Sin permiso para administrar recursos' using errcode='42501';end if;
+ if p_action in ('template','deactivate') and not private.member_has_permission(p_workspace,u,'manage_training_templates') then raise exception 'Sin permiso para administrar plantillas' using errcode='42501';end if;
+ if p_action='resource' then
+ kind:=p_payload->>'source_kind'; sid:=(p_payload->>'source_id')::uuid;
+ if not exists(select 1 from private.training_catalog(p_workspace,u) c where c.source_kind=kind and c.source_id=sid) then raise exception 'Recurso no disponible'; end if;
+ insert into public.training_resources(workspace_id,source_kind,source_id,active,pages,minutes_override)
+ values(p_workspace,kind,sid,coalesce((p_payload->>'active')::boolean,true),(p_payload->>'pages')::integer,(p_payload->>'minutes_override')::integer)
+ on conflict(workspace_id,source_kind,source_id) do update set active=excluded.active,pages=excluded.pages,minutes_override=excluded.minutes_override returning id into rid;
+ elsif p_action='template' then
+ rid:=coalesce((p_payload->>'id')::uuid,gen_random_uuid()); if exists(select 1 from public.training_templates where id=rid and workspace_id<>p_workspace) then raise exception 'Plantilla no disponible' using errcode='42501';end if; roleid:=(p_payload->>'role_id')::uuid; posid:=(p_payload->>'position_id')::uuid;
+ if num_nonnulls(roleid,posid)<>1 or (roleid is not null and not exists(select 1 from public.workspace_roles where id=roleid and workspace_id=p_workspace and active)) or (posid is not null and not exists(select 1 from public.staff_job_titles where id=posid and workspace_id=p_workspace and active)) then raise exception 'Selecciona un rol o puesto activo'; end if;
+ select coalesce(array_agg(distinct x::uuid),'{}'::uuid[]) into ids from jsonb_array_elements_text(coalesce(p_payload->'resource_ids','[]'::jsonb)) x;
+ if cardinality(ids)=0 or cardinality(ids)>500 or exists(select 1 from unnest(ids) x where not exists(select 1 from private.training_catalog(p_workspace,u) c where c.resource_id=x and c.active)) then raise exception 'Selecciona recursos activos y autorizados'; end if;
+ insert into public.training_templates(id,workspace_id,title,role_id,position_id,resource_ids,active) values(rid,p_workspace,trim(p_payload->>'title'),roleid,posid,ids,true)
+ on conflict(id) do update set title=excluded.title,role_id=excluded.role_id,position_id=excluded.position_id,resource_ids=excluded.resource_ids,active=true where training_templates.workspace_id=p_workspace;
+ elsif p_action='deactivate' then
+ update public.training_templates set active=false where workspace_id=p_workspace and id=(p_payload->>'id')::uuid;
+ else raise exception 'Acción desconocida'; end if;
+ return jsonb_build_object('ok',true);
+end $$;
+create or replace function public.training_position_plan(p_workspace uuid,p_position uuid,p_resources uuid[]) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); ids uuid[]; old_ids uuid[]; pid uuid; label text; begin
+ if u is null or not private.member_has_permission(p_workspace,u,'view_training') or not private.member_has_permission(p_workspace,u,'manage_training_templates') then raise exception 'Sin permiso para administrar plantillas' using errcode='42501';end if;
+ select name into label from public.staff_job_titles where id=p_position and workspace_id=p_workspace and active;
+ if label is null then raise exception 'Selecciona un puesto activo';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||p_position::text||'training_plan',0));
+ select coalesce(array_agg(distinct x),'{}'::uuid[]) into ids from unnest(coalesce(p_resources,'{}'::uuid[])) x;
+ select coalesce(array_agg(distinct x),'{}'::uuid[]) into old_ids from public.training_templates t cross join lateral unnest(t.resource_ids) x where t.workspace_id=p_workspace and t.position_id=p_position and t.active;
+ if cardinality(ids)>500 or array_position(ids,null) is not null or exists(select 1 from unnest(ids)x where not x=any(old_ids) and not exists(select 1 from private.training_catalog(p_workspace,u)c where c.resource_id=x and c.active)) then raise exception 'Selecciona recursos activos y autorizados';end if;
+ select id into pid from public.training_templates where workspace_id=p_workspace and position_id=p_position and active order by id limit 1;
+ if cardinality(ids)=0 then
+ update public.training_templates set active=false where workspace_id=p_workspace and position_id=p_position and active;
+ elsif pid is null then
+ insert into public.training_templates(workspace_id,title,position_id,resource_ids,active) values(p_workspace,left('Capacitación · '||label,150),p_position,ids,true);
+ else
+ update public.training_templates set resource_ids=ids where id=pid and workspace_id=p_workspace;
+ update public.training_templates set active=false where workspace_id=p_workspace and position_id=p_position and active and id<>pid;
+ end if;
+ return jsonb_build_object('ok',true,'resources',cardinality(ids));
+end $$;
+create or replace function public.training_snapshot(p_workspace uuid) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); admin boolean; can_resources boolean; can_templates boolean; can_report boolean; result jsonb; begin
+ if u is null or not private.member_has_permission(p_workspace,u,'view_training') then raise exception 'Acceso denegado' using errcode='42501'; end if;
+ admin:=private.is_workspace_superadmin(p_workspace,u);
+ can_resources:=private.member_has_permission(p_workspace,u,'manage_training_resources');
+ can_templates:=private.member_has_permission(p_workspace,u,'manage_training_templates');
+ can_report:=private.member_has_permission(p_workspace,u,'view_training_report');
+ with c as materialized (select * from private.training_catalog(p_workspace,u)), assigned as (
+ select c.*,coalesce(p.seconds,0) seconds,p.completed_at,case when p.completed_at is not null then 100 else coalesce(p.reading_progress,0) end reading_progress,coalesce(p.reading_position,'{}'::jsonb) reading_position,p.completion_seconds,p.completion_target_seconds,case when p.completed_at is not null then coalesce(p.completion_timing,'legacy') end completion_timing from c left join public.training_progress p on p.workspace_id=p_workspace and p.user_id=u and p.resource_id=c.resource_id and p.version_id=c.version_id
+ where c.active and private.training_assigned(p_workspace,u,c.resource_id))
+ select jsonb_build_object('admin',admin,'permissions',jsonb_build_object('resources',can_resources,'templates',can_templates,'report',can_report),'assignments',coalesce((select jsonb_agg(to_jsonb(a) order by a.title) from assigned a),'[]'::jsonb),
+ 'unavailable',(select count(distinct r.id) from public.training_resources r where r.workspace_id=p_workspace and r.active and private.training_assigned(p_workspace,u,r.id) and not exists(select 1 from c where c.resource_id=r.id)),
+ 'catalog',case when can_resources or can_templates then coalesce((select jsonb_agg(to_jsonb(c) order by c.title) from c where can_resources or c.active),'[]'::jsonb) else '[]'::jsonb end) into result;
+ if can_templates then
+ result:=result||jsonb_build_object(
+ 'roles',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.workspace_roles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'positions',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.staff_job_titles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'templates',coalesce((select jsonb_agg(to_jsonb(t) order by t.title) from public.training_templates t where t.workspace_id=p_workspace),'[]'::jsonb));
+ end if;
+ if can_report then
+ result:=result||jsonb_build_object('report',coalesce((select jsonb_agg(to_jsonb(x) order by x.name) from (
+ select m.user_id,coalesce(pr.full_name,pr.email,'Colaborador') name,
+ count(distinct r.id) total,count(distinct r.id) filter(where pg.completed_at is not null) completed,
+ count(distinct r.id) filter(where pg.completed_at is not null and pg.completion_timing='early') early,
+ count(distinct r.id) filter(where pg.completed_at is not null and pg.completion_timing='met') met,
+ count(distinct r.id) filter(where pg.completed_at is not null and coalesce(pg.completion_timing,'legacy')='legacy') legacy,
+ jsonb_agg(distinct jsonb_build_object('resource_id',r.id,'title',case when a.id is not null and private.training_metadata_audience_v65(a.workspace_id,u,a.access_rules) then a.title when d.id is not null and private.training_metadata_audience_v65(d.workspace_id,u,d.access_rules) then d.title else 'Recurso no disponible o restringido' end,'reading_progress',case when pg.completed_at is not null then 100 else coalesce(pg.reading_progress,0) end,'seconds',coalesce(pg.seconds,0),'completion_seconds',pg.completion_seconds,'completion_target_seconds',pg.completion_target_seconds,'completion_timing',case when pg.completed_at is not null then coalesce(pg.completion_timing,'legacy') end,'completed_at',pg.completed_at)) resources
+ from public.workspace_members m join public.training_templates t on t.workspace_id=m.workspace_id and t.active and (t.role_id=m.role_id or t.position_id=m.job_title_id)
+ join public.training_resources r on r.workspace_id=m.workspace_id and r.id=any(t.resource_ids) and r.active
+ left join public.knowledge_articles a on r.source_kind='article' and a.id=r.source_id and a.workspace_id=m.workspace_id and a.status='published'
+ left join public.knowledge_documents d on r.source_kind='document' and d.id=r.source_id and d.workspace_id=m.workspace_id and d.status='published'
+ left join public.training_progress pg on pg.workspace_id=m.workspace_id and pg.user_id=m.user_id and pg.resource_id=r.id and pg.version_id=coalesce(a.active_version_id,d.version_id)
+ left join public.profiles pr on pr.id=m.user_id where m.workspace_id=p_workspace and m.active group by m.user_id,pr.full_name,pr.email
+ )x),'[]'::jsonb));
+ end if; return result;
+end $$;
+
+revoke all on function private.training_catalog(uuid,uuid) from public,anon,authenticated;
+revoke all on function public.training_config(uuid,text,jsonb),public.training_position_plan(uuid,uuid,uuid[]),public.training_snapshot(uuid) from public,anon;
+grant execute on function public.training_config(uuid,text,jsonb),public.training_position_plan(uuid,uuid,uuid[]),public.training_snapshot(uuid) to authenticated;
+notify pgrst,'reload schema';
+
+commit;
