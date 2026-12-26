@@ -1809,3 +1809,159 @@ create policy training_assigned_storage_read on storage.objects for select to au
 notify pgrst,'reload schema';
 
 commit;
+
+
+begin;
+-- v17.30.64: position-based reading progress and actual active duration.
+alter table public.training_progress add column if not exists reading_progress numeric(5,2) not null default 0 check(reading_progress between 0 and 100);
+alter table public.training_progress add column if not exists reading_position jsonb not null default '{}'::jsonb;
+alter table public.training_progress add column if not exists active_ms bigint not null default 0 check(active_ms>=0);
+alter table public.training_progress add column if not exists completion_seconds integer check(completion_seconds>=0);
+alter table public.training_progress add column if not exists completion_target_seconds integer check(completion_target_seconds>0);
+alter table public.training_progress add column if not exists completion_timing text check(completion_timing in ('early','met','legacy'));
+update public.training_progress set active_ms=greatest(active_ms,seconds::bigint*1000) where active_ms<seconds::bigint*1000;
+update public.training_progress set reading_progress=100,completion_timing='legacy',completion_seconds=seconds where completed_at is not null and completion_timing is null;
+-- Fetch only the requested published resource on each heartbeat; do not scan the entire catalog.
+create or replace function private.training_goal_v64(w uuid,u uuid,rid uuid,vid uuid) returns integer
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ with src as (
+ select r.pages,r.minutes_override,coalesce(nullif(v.content,''),v.content_blocks::text) body,0::bigint size_bytes,1+(select count(*)::int from jsonb_array_elements(v.content_blocks) b where b->>'type'='pagebreak') inferred_pages
+ from public.training_resources r join public.knowledge_articles a on a.id=r.source_id and a.workspace_id=w join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=w
+ where r.workspace_id=w and r.id=rid and r.active and r.source_kind='article' and a.status='published' and v.status='published' and v.id=vid and private.training_source_allowed(w,u,'article',a.id,a.access_rules)
+ union all
+ select r.pages,r.minutes_override,d.extracted_text,d.size_bytes,0 from public.training_resources r join public.knowledge_documents d on d.id=r.source_id and d.workspace_id=w
+ where r.workspace_id=w and r.id=rid and r.active and r.source_kind='document' and d.status='published' and d.processing_state='ready' and d.version_id=vid and private.training_source_allowed(w,u,'document',d.id,d.access_rules)
+ )
+ select 60*coalesce(minutes_override,least(240,greatest(1,coalesce(pages,inferred_pages),ceil(cardinality(regexp_split_to_array(trim(regexp_replace(body,'<[^>]+>',' ','g')),'\s+'))/180.0)::int,case when length(trim(body))<100 then ceil(size_bytes/250000.0)::int else least(30,ceil(size_bytes/1000000.0)::int) end))) from src
+$$;
+revoke all on function private.training_goal_v64(uuid,uuid,uuid,uuid) from public,anon,authenticated;
+create or replace function public.training_track_v64(p_workspace uuid,p_resource uuid,p_version uuid,p_action text,p_token uuid default null,p_position jsonb default null) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); goal int; r public.training_progress%rowtype; ts timestamptz; delta bigint:=0; total_ms bigint; pos jsonb; pct numeric; peak numeric; kind text; unit_id int; subunit_id int; offs numeric; begin
+ if u is null or not private.training_assigned(p_workspace,u,p_resource) then raise exception 'Capacitación no asignada' using errcode='42501';end if;
+ goal:=private.training_goal_v64(p_workspace,u,p_resource,p_version);
+ if goal is null then raise exception 'Recurso no disponible o versión sustituida' using errcode='42501';end if;
+ if p_action not in ('start','tick','pause','finish','position') then raise exception 'Acción desconocida';end if;
+ if p_position is not null then
+  if jsonb_typeof(p_position)<>'object' or octet_length(p_position::text)>2048 then raise exception 'Posición inválida';end if;
+  kind:=p_position->>'kind'; unit_id:=coalesce((p_position->>'unit')::int,0);subunit_id:=coalesce((p_position->>'subunit')::int,0);offs:=(p_position->>'offset')::numeric;pct:=(p_position->>'percent')::numeric;peak:=coalesce((p_position->>'furthest')::numeric,pct);
+  if kind is null or kind not in ('scroll','pdf','slides','sheet','media') or unit_id not between 0 and 100000 or subunit_id not between 0 and 100000 or offs is null or offs not between 0 and 1 or pct is null or pct not between 0 and 100 or peak is null or peak not between pct and 100 then raise exception 'Posición inválida';end if;
+  pos:=jsonb_build_object('kind',kind,'unit',unit_id,'subunit',subunit_id,'offset',round(offs,6),'percent',round(pct,2));
+ end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||u::text,0));ts:=clock_timestamp();
+ select * into r from public.training_progress where workspace_id=p_workspace and user_id=u and resource_id=p_resource and version_id=p_version for update;
+ if p_action in ('start','position') and not found then
+  insert into public.training_progress(workspace_id,user_id,resource_id,version_id) values(p_workspace,u,p_resource,p_version) returning * into r;
+ elsif not found then raise exception 'Sesión de lectura no activa';end if;
+ if r.completed_at is not null then
+  return jsonb_build_object('seconds',r.seconds,'target_seconds',coalesce(r.completion_target_seconds,goal),'completed_at',r.completed_at,'token',null,'reading_progress',100,'reading_position',r.reading_position,'completion_timing',coalesce(r.completion_timing,'legacy'),'completion_seconds',coalesce(r.completion_seconds,r.seconds),'completion_target_seconds',r.completion_target_seconds);
+ end if;
+ if p_action='start' then
+  update public.training_progress set reader_token=null,last_ping=null where workspace_id=p_workspace and user_id=u and reader_token is not null;
+  r.reader_token:=gen_random_uuid();r.last_ping:=ts;
+ elsif p_action='position' then
+  if r.reader_token is not null and r.reader_token is distinct from p_token then
+   if r.last_ping is not null and ts-r.last_ping>interval '30 seconds' then r.reader_token:=null;r.last_ping:=null;else raise exception 'Hay una sesión de lectura activa';end if;
+  end if;
+ else
+  if p_token is null or r.reader_token is distinct from p_token then raise exception 'Sesión de lectura no activa';end if;
+  if r.last_ping is not null and ts-r.last_ping between interval '0 seconds' and interval '25 seconds' then
+   delta:=greatest(0,floor(extract(epoch from ts-r.last_ping)*1000)::bigint);
+  end if;
+  r.last_ping:=ts;
+ end if;
+ total_ms:=least(2147483647000::bigint,greatest(r.active_ms,r.seconds::bigint*1000)+delta);
+ r.active_ms:=total_ms;r.seconds:=floor(total_ms/1000.0)::int;
+ if pos is not null then r.reading_position:=pos;r.reading_progress:=greatest(r.reading_progress,round(peak,2));end if;
+ if p_action='finish' then
+  if r.reading_progress<100 then raise exception 'Recorre el contenido hasta el 100%% antes de confirmar la lectura';end if;
+  r.completed_at:=ts;r.completion_seconds:=r.seconds;r.completion_target_seconds:=goal;r.completion_timing:=case when total_ms<goal::bigint*1000 then 'early' else 'met' end;
+ end if;
+ if p_action in ('pause','finish') then r.reader_token:=null;r.last_ping:=null;end if;
+ update public.training_progress set seconds=r.seconds,active_ms=r.active_ms,reading_progress=r.reading_progress,reading_position=r.reading_position,reader_token=r.reader_token,last_ping=r.last_ping,completed_at=r.completed_at,completion_seconds=r.completion_seconds,completion_target_seconds=r.completion_target_seconds,completion_timing=r.completion_timing where workspace_id=p_workspace and user_id=u and resource_id=p_resource and version_id=p_version;
+ return jsonb_build_object('seconds',r.seconds,'target_seconds',goal,'completed_at',r.completed_at,'token',r.reader_token,'reading_progress',r.reading_progress,'reading_position',r.reading_position,'completion_timing',r.completion_timing,'completion_seconds',r.completion_seconds,'completion_target_seconds',r.completion_target_seconds);
+end $$;
+revoke all on function public.training_track_v64(uuid,uuid,uuid,text,uuid,jsonb) from public,anon;
+grant execute on function public.training_track_v64(uuid,uuid,uuid,text,uuid,jsonb) to authenticated;
+-- Preserve old API signature for older clients, with the new completion rule.
+create or replace function public.training_track(p_workspace uuid,p_resource uuid,p_version uuid,p_action text,p_token uuid default null) returns jsonb
+language sql security invoker set search_path=pg_catalog,public,pg_temp as $$
+ select public.training_track_v64(p_workspace,p_resource,p_version,p_action,p_token,null)
+$$;
+revoke all on function public.training_track(uuid,uuid,uuid,text,uuid) from public,anon;
+grant execute on function public.training_track(uuid,uuid,uuid,text,uuid) to authenticated;
+-- One position-centric plan, preserving historical template/progress records.
+create or replace function public.training_position_plan(p_workspace uuid,p_position uuid,p_resources uuid[]) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); ids uuid[]; old_ids uuid[]; pid uuid; label text; begin
+ if u is null or not private.is_workspace_superadmin(p_workspace,u) then raise exception 'Solo Superadmin' using errcode='42501';end if;
+ select name into label from public.staff_job_titles where id=p_position and workspace_id=p_workspace and active;
+ if label is null then raise exception 'Selecciona un puesto activo';end if;
+ perform pg_advisory_xact_lock(hashtextextended(p_workspace::text||p_position::text||'training_plan',0));
+ select coalesce(array_agg(distinct x),'{}'::uuid[]) into ids from unnest(coalesce(p_resources,'{}'::uuid[])) x;
+ select coalesce(array_agg(distinct x),'{}'::uuid[]) into old_ids from public.training_templates t cross join lateral unnest(t.resource_ids) x where t.workspace_id=p_workspace and t.position_id=p_position and t.active;
+ if cardinality(ids)>500 or array_position(ids,null) is not null or exists(select 1 from unnest(ids)x where not x=any(old_ids) and not exists(select 1 from private.training_catalog(p_workspace,u)c where c.resource_id=x and c.active)) then raise exception 'Selecciona recursos activos y autorizados';end if;
+ select id into pid from public.training_templates where workspace_id=p_workspace and position_id=p_position and active order by id limit 1;
+ if cardinality(ids)=0 then
+ update public.training_templates set active=false where workspace_id=p_workspace and position_id=p_position and active;
+ elsif pid is null then
+ insert into public.training_templates(workspace_id,title,position_id,resource_ids,active) values(p_workspace,left('Capacitación · '||label,150),p_position,ids,true);
+ else
+ update public.training_templates set resource_ids=ids where id=pid and workspace_id=p_workspace;
+ update public.training_templates set active=false where workspace_id=p_workspace and position_id=p_position and active and id<>pid;
+ end if;
+ return jsonb_build_object('ok',true,'resources',cardinality(ids));
+end $$;
+revoke all on function public.training_position_plan(uuid,uuid,uuid[]) from public,anon;
+grant execute on function public.training_position_plan(uuid,uuid,uuid[]) to authenticated;
+
+create or replace function public.training_snapshot(p_workspace uuid) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); admin boolean; result jsonb; begin
+ if u is null or not private.member_has_permission(p_workspace,u,'view_training') then raise exception 'Acceso denegado' using errcode='42501'; end if;
+ admin:=private.is_workspace_superadmin(p_workspace,u);
+ with c as materialized (select * from private.training_catalog(p_workspace,u)), assigned as (
+ select c.*,coalesce(p.seconds,0) seconds,p.completed_at,case when p.completed_at is not null then 100 else coalesce(p.reading_progress,0) end reading_progress,coalesce(p.reading_position,'{}'::jsonb) reading_position,p.completion_seconds,p.completion_target_seconds,case when p.completed_at is not null then coalesce(p.completion_timing,'legacy') end completion_timing from c left join public.training_progress p on p.workspace_id=p_workspace and p.user_id=u and p.resource_id=c.resource_id and p.version_id=c.version_id
+ where c.active and private.training_assigned(p_workspace,u,c.resource_id))
+ select jsonb_build_object('admin',admin,'assignments',coalesce((select jsonb_agg(to_jsonb(a) order by a.title) from assigned a),'[]'::jsonb),
+ 'unavailable',(select count(distinct r.id) from public.training_resources r where r.workspace_id=p_workspace and r.active and private.training_assigned(p_workspace,u,r.id) and not exists(select 1 from c where c.resource_id=r.id)),
+ 'catalog',case when admin then coalesce((select jsonb_agg(to_jsonb(c) order by c.title) from c),'[]'::jsonb) else '[]'::jsonb end) into result;
+ if admin then
+ result:=result||jsonb_build_object(
+ 'roles',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.workspace_roles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'positions',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.staff_job_titles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'templates',coalesce((select jsonb_agg(to_jsonb(t) order by t.title) from public.training_templates t where t.workspace_id=p_workspace),'[]'::jsonb),
+ 'report',coalesce((select jsonb_agg(to_jsonb(x) order by x.name) from (
+ select m.user_id,coalesce(pr.full_name,pr.email,'Colaborador') name,
+ count(distinct r.id) total,count(distinct r.id) filter(where pg.completed_at is not null) completed,
+ count(distinct r.id) filter(where pg.completed_at is not null and pg.completion_timing='early') early,
+ count(distinct r.id) filter(where pg.completed_at is not null and pg.completion_timing='met') met,
+ count(distinct r.id) filter(where pg.completed_at is not null and coalesce(pg.completion_timing,'legacy')='legacy') legacy,
+ jsonb_agg(distinct jsonb_build_object('resource_id',r.id,'title',case when a.id is not null and private.knowledge_audience_v27(a.workspace_id,a.access_rules) then a.title when d.id is not null and private.knowledge_audience_v27(d.workspace_id,d.access_rules) then d.title else 'Recurso no disponible o restringido' end,'reading_progress',case when pg.completed_at is not null then 100 else coalesce(pg.reading_progress,0) end,'seconds',coalesce(pg.seconds,0),'completion_seconds',pg.completion_seconds,'completion_target_seconds',pg.completion_target_seconds,'completion_timing',case when pg.completed_at is not null then coalesce(pg.completion_timing,'legacy') end,'completed_at',pg.completed_at)) resources
+ from public.workspace_members m join public.training_templates t on t.workspace_id=m.workspace_id and t.active and (t.role_id=m.role_id or t.position_id=m.job_title_id)
+ join public.training_resources r on r.workspace_id=m.workspace_id and r.id=any(t.resource_ids) and r.active
+ left join public.knowledge_articles a on r.source_kind='article' and a.id=r.source_id and a.workspace_id=m.workspace_id and a.status='published'
+ left join public.knowledge_documents d on r.source_kind='document' and d.id=r.source_id and d.workspace_id=m.workspace_id and d.status='published'
+ left join public.training_progress pg on pg.workspace_id=m.workspace_id and pg.user_id=m.user_id and pg.resource_id=r.id and pg.version_id=coalesce(a.active_version_id,d.version_id)
+ left join public.profiles pr on pr.id=m.user_id where m.workspace_id=p_workspace and m.active group by m.user_id,pr.full_name,pr.email
+ )x),'[]'::jsonb));
+ end if; return result;
+end $$;
+notify pgrst,'reload schema';
+
+create or replace function private.training_source_allowed(w uuid,u uuid,k text,sid uuid,rules jsonb)
+returns boolean language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select exists(
+ select 1 from public.training_resources r
+ join public.workspace_members m on m.workspace_id=r.workspace_id and m.user_id=u and m.active
+ where r.workspace_id=w and r.source_kind=k and r.source_id=sid and r.active
+ and private.member_has_permission(w,u,'view_training')
+ and private.training_assigned(w,u,r.id)
+ and (rules->>'mode'='workspace' or (rules->>'mode'='restricted' and (rules->'users' ? u::text or rules->'roles' ? m.role_id::text or rules->'positions' ? m.job_title_id::text)))
+ )
+$$;
+revoke all on function private.training_source_allowed(uuid,uuid,text,uuid,jsonb) from public,anon,authenticated;
+
+notify pgrst,'reload schema';
+
+commit;
