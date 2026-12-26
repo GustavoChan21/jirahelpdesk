@@ -3,14 +3,15 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PLATFORM_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_training","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
 function randomPassword(){const chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";const a=new Uint32Array(18);crypto.getRandomValues(a);return Array.from(a,n=>chars[n%chars.length]).join("")}
 function memberPermission(member:any,role:any,permission:string){
   if(member?.role==="superadmin")return true;
   if(typeof member?.permissions?.[permission]==="boolean")return member.permissions[permission];
   if(typeof role?.permissions?.[permission]==="boolean")return role.permissions[permission];
+  if(permission==="view_training")return true;
   const base=role?.base_role||member?.role||"consulta";
-  const defaults:any={superadmin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),admin:Object.fromEntries(PERMISSIONS.map(k=>[k,!["delete_approved_vacations", "view_partners", "create_partners", "edit_partners", "delete_partners", "manage_partner_inventory", "add_partner_comments", "delete_partner_comments"].includes(k)])),pm:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,delete_tickets:true,manage_sprints:true,qa_review:true,manage_helpdesk:true,view_knowledge:true,create_knowledge:true,edit_knowledge:true,view_vacations:true,request_vacations:true,view_vacation_projection:true,manage_vacations:true,manage_ticket_fields:true},dev:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,view_knowledge:true,view_vacations:true,request_vacations:true},qa:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,qa_review:true,view_knowledge:true,view_vacations:true,request_vacations:true},consulta:{view_dashboard:true,view_tickets:true,view_knowledge:true,view_vacations:true}};
+  const defaults:any={superadmin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),admin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),pm:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,delete_tickets:true,manage_sprints:true,qa_review:true,manage_helpdesk:true,view_knowledge:true,create_knowledge:true,edit_knowledge:true,view_vacations:true,request_vacations:true,view_vacation_projection:true,manage_vacations:true,manage_ticket_fields:true},dev:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,view_knowledge:true,view_vacations:true,request_vacations:true},qa:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,qa_review:true,view_knowledge:true,view_vacations:true,request_vacations:true},consulta:{view_dashboard:true,view_tickets:true,view_knowledge:true,view_vacations:true}};
   return Boolean(defaults[base]?.[permission]);
 }
 
@@ -62,19 +63,9 @@ Deno.serve(async(req:Request)=>{
 
       const email=String(body.email||"").trim().toLowerCase();
       const fullName=String(body.full_name||"").trim();
-      const jobTitleId=body.job_title_id===undefined?target.job_title_id:(body.job_title_id?String(body.job_title_id):null);
-      const destinationId=body.destination_id===undefined?target.destination_id:(body.destination_id?String(body.destination_id):null);
-      if(destinationId&&destinationId!==target.destination_id){const {data,error}=await admin.from("staff_destinations").select("id,active").eq("workspace_id",workspaceId).eq("id",destinationId).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Destino inválido.");}
-      let jobTitle=String(body.job_title||"").trim();
+      const jobTitle=String(body.job_title||"").trim();
       if(!email||!email.includes("@"))throw new Error("Ingresa un correo válido.");
       if(fullName.length>160||jobTitle.length>160)throw new Error("Nombre o puesto demasiado largo.");
-      if(jobTitleId){
-        const {data:position,error:positionError}=await admin.from("staff_job_titles").select("id,name,active").eq("workspace_id",workspaceId).eq("id",jobTitleId).maybeSingle();
-        if(positionError)throw positionError;
-        if(!position)throw new Error("El puesto seleccionado no pertenece a este workspace.");
-        if(position.active===false&&target.job_title_id!==jobTitleId)throw new Error("El puesto seleccionado está inactivo.");
-        jobTitle=String(position.name||"").trim();
-      }else{jobTitle="";}
       const routingDescription=String(body.helpdesk_routing_description||"").trim();
       if(routingDescription.length>1600)throw new Error("La descripción de enrutamiento es demasiado larga.");
       const portal=roleDef.code==="helpdesk_requester";
@@ -89,7 +80,10 @@ Deno.serve(async(req:Request)=>{
         const {data:overflow}=await admin.from("workspace_members").select("user_id,active").eq("workspace_id",workspaceId).eq("user_id",overflowUserId).maybeSingle();
         if(!overflow?.active)throw new Error("El responsable de respaldo no está activo en este workspace.");
       }
-      const rawPermissions=roleDef.code==="superadmin"?{}:cleanPermissions(body.permissions??target.permissions);const permissions=portal?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
+      const rawPermissions=roleDef.code==="superadmin"?{}:cleanPermissions(body.permissions??target.permissions);const permissions=portal?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_training","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
+ const jobTitleId=body.job_title_id===undefined?target.job_title_id:(body.job_title_id?String(body.job_title_id):null);
+ const destinationId=body.destination_id===undefined?target.destination_id:(body.destination_id?String(body.destination_id):null);
+ for(const [table,id,previous] of [["staff_job_titles",jobTitleId,target.job_title_id],["staff_destinations",destinationId,target.destination_id]]){if(id&&id!==previous){const {data,error}=await admin.from(table).select("id,active").eq("workspace_id",workspaceId).eq("id",id).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Puesto o destino inválido.");}}
       const allProducts=roleDef.code==="superadmin"?true:portal?false:Boolean(body.all_products);
       let productIds=portal||allProducts?[]:(Array.isArray(body.product_ids)?[...new Set(body.product_ids.map((x:any)=>String(x)).filter(Boolean))]:[]);
       if(productIds.length){
@@ -131,7 +125,7 @@ Deno.serve(async(req:Request)=>{
         if(!allProducts&&productIds.length){const {error:insertProductsError}=await admin.from("workspace_member_products").insert(productIds.map((product_id:string)=>({workspace_id:workspaceId,user_id:targetUserId,product_id})));if(insertProductsError)throw insertProductsError;}
         const {data:authUser,error:authError}=await admin.auth.admin.updateUserById(targetUserId,{email,email_confirm:true,user_metadata:{...oldMeta,full_name:fullName||null}});
         if(authError)throw authError;
-        return new Response(JSON.stringify({ok:true,user_id:targetUserId,email:authUser.user?.email||email,role_id:roleDef.id,role:roleDef.base_role,job_title_id:jobTitleId,job_title:jobTitle||null,active:body.active!==false,all_products:allProducts,product_ids:productIds}),{headers:{...cors,"Content-Type":"application/json"}});
+        return new Response(JSON.stringify({ok:true,user_id:targetUserId,email:authUser.user?.email||email,role_id:roleDef.id,role:roleDef.base_role,active:body.active!==false,all_products:allProducts,product_ids:productIds}),{headers:{...cors,"Content-Type":"application/json"}});
       }catch(error){
         try{await rollback()}catch(rollbackError){console.error("manage-member rollback failed",rollbackError)}
         throw error;

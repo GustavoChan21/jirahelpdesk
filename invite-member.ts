@@ -3,7 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.119.0";
 
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"authorization, x-client-info, apikey, content-type"};
 const PROD_APP_URL="https://jiratrobbu.vercel.app/";
-const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","view_vacation_projection","manage_vacations","manage_staff","manage_products","manage_ticket_fields","manage_settings","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
+const PERMISSIONS=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_helpdesk","manage_staff","manage_products","manage_ticket_fields","manage_settings","view_training","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_vacations","request_vacations","manage_vacations","delete_approved_vacations","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"] as const;
 
 function safeRedirect(value:unknown){
   try{
@@ -16,6 +16,11 @@ function randomPassword(){
   const chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
   const a=new Uint32Array(18);crypto.getRandomValues(a);
   return Array.from(a,n=>chars[n%chars.length]).join("");
+}
+function passwordError(value:string){
+  if(value.length<10)return "La contraseña debe tener al menos 10 caracteres.";
+  if(!/[A-Z]/.test(value)||!/[a-z]/.test(value)||!/[0-9]/.test(value)||!/[!@#$%&*?_\-+.]/.test(value))return "La contraseña debe incluir mayúscula, minúscula, número y símbolo.";
+  return "";
 }
 function legacyRole(value:string){
   if(value==="reporter")return {code:"consulta",extra:{create_tickets:true}};
@@ -41,14 +46,15 @@ function memberPermission(member:any, role:any, permission:string){
   if(member?.role==="superadmin")return true;
   if(typeof member?.permissions?.[permission]==="boolean")return member.permissions[permission];
   if(typeof role?.permissions?.[permission]==="boolean")return role.permissions[permission];
+  if(permission==="view_training")return true;
   const base=role?.base_role||member?.role||"consulta";
   const defaults:any={
     superadmin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),
-    admin:Object.fromEntries(PERMISSIONS.map(k=>[k,!["delete_approved_vacations", "view_partners", "create_partners", "edit_partners", "delete_partners", "manage_partner_inventory", "add_partner_comments", "delete_partner_comments"].includes(k)])),
-    pm:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,delete_tickets:true,manage_sprints:true,qa_review:true,manage_helpdesk:true,view_knowledge:true,create_knowledge:true,edit_knowledge:true,delete_knowledge:false,view_vacations:true,request_vacations:true,view_vacation_projection:true,manage_vacations:true,manage_ticket_fields:true},
+    admin:Object.fromEntries(PERMISSIONS.map(k=>[k,true])),
+    pm:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,delete_tickets:true,manage_sprints:true,qa_review:true,manage_helpdesk:true,manage_ticket_fields:true,view_knowledge:true,create_knowledge:true,edit_knowledge:true,view_vacations:true,request_vacations:true,manage_vacations:true},
     dev:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,view_knowledge:true,view_vacations:true,request_vacations:true},
     qa:{view_dashboard:true,view_tickets:true,create_tickets:true,edit_tickets:true,qa_review:true,view_knowledge:true,view_vacations:true,request_vacations:true},
-    consulta:{view_dashboard:true,view_tickets:true,view_knowledge:true,view_vacations:true},
+    consulta:{view_dashboard:true,view_tickets:true,view_knowledge:true},
   };
   return Boolean(defaults[base]?.[permission]);
 }
@@ -76,17 +82,6 @@ Deno.serve(async(req:Request)=>{
       return new Response(JSON.stringify({error:"No tienes permiso para administrar Staff en este workspace."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
-    const jobTitleId=body.job_title_id?String(body.job_title_id):null;
-    const destinationId=body.destination_id?String(body.destination_id):null;
-    if(destinationId){const {data,error}=await admin.from("staff_destinations").select("id,active").eq("workspace_id",workspaceId).eq("id",destinationId).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Destino inválido.");}
-    let jobTitle=String(body.job_title??"").trim();
-    if(jobTitleId){
-      const {data:position,error:positionError}=await admin.from("staff_job_titles").select("id,name,active").eq("workspace_id",workspaceId).eq("id",jobTitleId).maybeSingle();
-      if(positionError)throw positionError;
-      if(!position||position.active===false)throw new Error("El puesto seleccionado no está disponible en este workspace.");
-      jobTitle=String(position.name||"").trim();
-    }else{jobTitle="";}
-
     const normalized=legacyRole(String(body.role??"consulta"));
     let role:any=null;
     if(body.role_id){
@@ -101,11 +96,11 @@ Deno.serve(async(req:Request)=>{
       return new Response(JSON.stringify({error:"Solo un Superadmin puede otorgar Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
-    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
+    const rawPermissions=role.code==="superadmin"?{}:cleanOverrides((body.permissions??{}) as Record<string,unknown>,normalized.extra); const overrides=role.code==="helpdesk_requester"?Object.fromEntries(Object.entries(rawPermissions).filter(([k])=>["view_training","view_knowledge","create_knowledge","edit_own_knowledge","publish_own_knowledge","edit_knowledge","delete_knowledge","view_partners","create_partners","edit_partners","delete_partners","manage_partner_inventory","add_partner_comments","delete_partner_comments","use_image_compressor"].includes(k))):rawPermissions;
     const roleDefaults:Record<string,boolean>={};
     for(const key of PERMISSIONS)roleDefaults[key]=memberPermission({role:role.base_role,permissions:{}},role,key);
     const effective={...roleDefaults,...overrides};
-    const productPermissionKeys=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_products"];
+    const productPermissionKeys=["view_dashboard","view_tickets","create_tickets","edit_tickets","delete_tickets","manage_sprints","qa_review","manage_products","manage_ticket_fields"];
     const needsProducts=role.code!=="helpdesk_requester"&&(role.code==="superadmin"||productPermissionKeys.some(key=>Boolean(effective[key])));
     const requestedProductIds=Array.isArray(body.product_ids)?[...new Set(body.product_ids.map(String))]:[];
     const allProducts=role.code==="superadmin"?true:needsProducts?Boolean(body.all_products):false;
@@ -116,17 +111,19 @@ Deno.serve(async(req:Request)=>{
       if(error)throw error;
       if((data?.length??0)!==productIds.length)throw new Error("Uno o más productos no pertenecen a este workspace.");
     }
-    const redirectTo=safeRedirect(body.redirect_to);
+    const jobTitleId=body.job_title_id?String(body.job_title_id):null;
+ const destinationId=body.destination_id?String(body.destination_id):null;
+ for(const [table,id] of [["staff_job_titles",jobTitleId],["staff_destinations",destinationId]]){if(id){const {data,error}=await admin.from(table).select("id,active").eq("workspace_id",workspaceId).eq("id",id).maybeSingle();if(error)throw error;if(!data?.active)throw new Error("Puesto o destino inválido.");}}
+ const redirectTo=safeRedirect(body.redirect_to);
     const authMode=body.auth_mode==="invite"?"invite":"password";
     const requestedPassword=String(body.password??"");
-    if(authMode==="password"&&requestedPassword.length<10)throw new Error("La contraseña inicial debe tener al menos 10 caracteres.");
+    if(authMode==="password"){const invalid=passwordError(requestedPassword);if(invalid)throw new Error(invalid.replace("La contraseña", "La contraseña inicial"));}
     let user=await findUserByEmail(admin,email);
     let invitationSent=false;
     let temporaryPassword:string|null=null;
     let inviteErrorMessage:string|null=null;
     const meta:any={workspace_id:workspaceId,role:role.base_role,role_id:role.id};
     if(fullName)meta.full_name=fullName;
-    if(jobTitle)meta.job_title=jobTitle;
 
     if(user&&authMode==="password")throw new Error("Este correo ya pertenece a un usuario. Para agregarlo al workspace usa Enviar invitación; la contraseña existente no se modifica desde Staff.");
 
@@ -151,13 +148,11 @@ Deno.serve(async(req:Request)=>{
     }
 
     if(!user?.id)throw new Error("No se pudo resolver el usuario.");
-    const {data:profile}=await admin.from("profiles").select("full_name,email,job_title").eq("id",user.id).maybeSingle();
-    const {error:profileUpdateError}=await admin.from("profiles").update({email:user.email||email,full_name:fullName||profile?.full_name||null,job_title:jobTitle||null,updated_at:new Date().toISOString()}).eq("id",user.id);
-    if(profileUpdateError)throw profileUpdateError;
+    const {data:profile}=await admin.from("profiles").select("full_name,email").eq("id",user.id).maybeSingle();
+    await admin.from("profiles").update({email:user.email||email,full_name:fullName||profile?.full_name||null,updated_at:new Date().toISOString()}).eq("id",user.id);
 
     const routingDescription=String(body.helpdesk_routing_description??"").trim().slice(0,4000)||null;
     const autoAssign=Boolean(body.helpdesk_auto_assign_enabled)&&role.base_role!=="consulta"&&role.code!=="helpdesk_requester";
-    if(autoAssign&&(!routingDescription||routingDescription.length<12))throw new Error("Describe con al menos 12 caracteres qué temas atiende este usuario para habilitar la autoasignación.");
     const dailyRaw=body.helpdesk_daily_limit;
     const activeRaw=body.helpdesk_active_limit;
     const dailyLimit=dailyRaw===null||dailyRaw===undefined||dailyRaw===""?null:Number(dailyRaw);
@@ -166,19 +161,21 @@ Deno.serve(async(req:Request)=>{
     if(activeLimit!==null&&(!Number.isInteger(activeLimit)||activeLimit<0||activeLimit>500))throw new Error("El límite de tickets activos debe estar entre 0 y 500.");
     const overflowMode=["inherit","fallback","queue","next_available"].includes(String(body.helpdesk_overflow_mode||"inherit"))?String(body.helpdesk_overflow_mode||"inherit"):"inherit";
     const overflowUserId=body.helpdesk_overflow_user_id?String(body.helpdesk_overflow_user_id):null;
+    if(autoAssign&&(!routingDescription||routingDescription.length<8))throw new Error("Para habilitar la autoasignación agrega una descripción clara de los temas que atiende este usuario.");
+    if(overflowUserId===user.id)throw new Error("El responsable de respaldo debe ser una persona diferente.");
     if(overflowUserId){
       const {data:overflowMember,error:overflowError}=await admin.from("workspace_members").select("user_id,active").eq("workspace_id",workspaceId).eq("user_id",overflowUserId).maybeSingle();
       if(overflowError)throw overflowError;
       if(!overflowMember?.active)throw new Error("El responsable de respaldo no es un miembro activo de este workspace.");
     }
 
-    const {data:existing}=await admin.from("workspace_members").select("role,role_id").eq("workspace_id",workspaceId).eq("user_id",user.id).maybeSingle();
+    const {data:existing}=await admin.from("workspace_members").select("role,role_id,job_title_id,destination_id").eq("workspace_id",workspaceId).eq("user_id",user.id).maybeSingle();
     if(existing?.role==="superadmin"&&caller.role!=="superadmin"){
       return new Response(JSON.stringify({error:"Solo un Superadmin puede modificar a otro Superadmin."}),{status:403,headers:{...cors,"Content-Type":"application/json"}});
     }
 
     const {error:memberError}=await admin.from("workspace_members").upsert({
-      workspace_id:workspaceId,user_id:user.id,role:role.base_role,role_id:role.id,active:true,job_title_id:jobTitleId,destination_id:destinationId,
+      workspace_id:workspaceId,user_id:user.id,role:role.base_role,role_id:role.id,active:true,job_title_id:body.job_title_id===undefined?existing?.job_title_id??null:jobTitleId,destination_id:body.destination_id===undefined?existing?.destination_id??null:destinationId,
       all_products:allProducts,permissions:overrides,
       helpdesk_routing_description:routingDescription,
       helpdesk_auto_assign_enabled:autoAssign,
@@ -203,7 +200,7 @@ Deno.serve(async(req:Request)=>{
     },{onConflict:"workspace_id,email"});
 
     return new Response(JSON.stringify({
-      ok:true,user_id:user.id,role_id:role.id,role_code:role.code,job_title_id:jobTitleId,job_title:jobTitle||null,
+      ok:true,user_id:user.id,role_id:role.id,role_code:role.code,
       invitation_sent:invitationSent,temporary_password:temporaryPassword,
       invite_warning:inviteErrorMessage,membership_active:true,
       status:user.email_confirmed_at||temporaryPassword?"accepted":"pending",

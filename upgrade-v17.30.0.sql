@@ -1612,3 +1612,200 @@ create policy ai_chat_own_read on public.ai_chat_turns for select to authenticat
 notify pgrst,'reload schema';
 
 commit;
+
+
+begin;
+-- v17.30.63: Capacitación como módulo independiente de Knowledge.
+create or replace function private.role_default_permission(p_role public.app_role,p_permission text)
+returns boolean language sql immutable security invoker set search_path=public,pg_temp as $$
+select case
+when p_role='superadmin' then true
+when p_permission='view_training' then true
+when p_permission='view_vacations' then p_role in ('admin','pm','dev','qa','consulta')
+when p_permission='request_vacations' then p_role in ('admin','pm','dev','qa')
+when p_role='admin' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk','manage_staff','manage_products','manage_settings','use_image_compressor')
+when p_role='pm' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk')
+when p_role='dev' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets')
+when p_role='qa' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','qa_review')
+when p_role='consulta' then p_permission in ('view_dashboard','view_tickets')
+else false end;
+$$;
+
+create or replace function private.training_assigned(w uuid,u uuid,r uuid) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select private.member_has_permission(w,u,'view_training') and exists(select 1 from public.training_templates t join public.workspace_members m on m.workspace_id=t.workspace_id and m.active and m.user_id=u
+ where t.workspace_id=w and t.active and (t.role_id=m.role_id or t.position_id=m.job_title_id) and r=any(t.resource_ids))
+$$;
+
+create or replace function private.training_catalog(w uuid,u uuid)
+returns table(source_kind text,source_id uuid,version_id uuid,version_number integer,title text,resource_id uuid,active boolean,pages integer,minutes_override integer,target_seconds integer)
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ with sources as (
+ select 'article'::text kind,a.id sid,v.id vid,v.version_number vn,v.title title,coalesce(nullif(v.content,''),v.content_blocks::text) body,0::bigint size_bytes,a.access_rules rules,1+(select count(*)::int from jsonb_array_elements(v.content_blocks) b where b->>'type'='pagebreak') inferred_pages
+ from public.knowledge_articles a join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=w
+ where a.workspace_id=w and a.status='published' and v.status='published'
+ union all select 'document',d.id,d.version_id,d.version_number,d.title,d.extracted_text,d.size_bytes,d.access_rules,0 from public.knowledge_documents d where d.workspace_id=w and d.status='published' and d.processing_state='ready'
+ )
+ select s.kind,s.sid,s.vid,s.vn,s.title,r.id,coalesce(r.active,false),r.pages,r.minutes_override,
+ 60*coalesce(r.minutes_override,least(240,greatest(1,coalesce(r.pages,s.inferred_pages),ceil(cardinality(regexp_split_to_array(trim(regexp_replace(s.body,'<[^>]+>',' ','g')),'\s+'))/180.0)::int,case when length(trim(s.body))<100 then ceil(s.size_bytes/250000.0)::int else least(30,ceil(s.size_bytes/1000000.0)::int) end)))
+ from sources s join public.workspace_members m on m.workspace_id=w and m.user_id=u and m.active
+ left join public.training_resources r on r.workspace_id=w and r.source_kind=s.kind and r.source_id=s.sid
+ where ((private.is_workspace_superadmin(w,u) and private.member_has_permission(w,u,'view_knowledge')) or (coalesce(r.active,false) and private.training_assigned(w,u,r.id))) and (s.rules->>'mode'='workspace' or (s.rules->>'mode'='restricted' and (s.rules->'users' ? u::text or s.rules->'roles' ? m.role_id::text or s.rules->'positions' ? m.job_title_id::text)))
+$$;
+
+create or replace function public.training_snapshot(p_workspace uuid) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); admin boolean; result jsonb; begin
+ if u is null or not private.member_has_permission(p_workspace,u,'view_training') then raise exception 'Acceso denegado' using errcode='42501'; end if;
+ admin:=private.is_workspace_superadmin(p_workspace,u);
+ with c as materialized (select * from private.training_catalog(p_workspace,u)), assigned as (
+ select c.*,coalesce(p.seconds,0) seconds,p.completed_at from c left join public.training_progress p on p.workspace_id=p_workspace and p.user_id=u and p.resource_id=c.resource_id and p.version_id=c.version_id
+ where c.active and private.training_assigned(p_workspace,u,c.resource_id))
+ select jsonb_build_object('admin',admin,'assignments',coalesce((select jsonb_agg(to_jsonb(a) order by a.title) from assigned a),'[]'::jsonb),
+ 'unavailable',(select count(distinct r.id) from public.training_resources r where r.workspace_id=p_workspace and r.active and private.training_assigned(p_workspace,u,r.id) and not exists(select 1 from c where c.resource_id=r.id)),
+ 'catalog',case when admin then coalesce((select jsonb_agg(to_jsonb(c) order by c.title) from c),'[]'::jsonb) else '[]'::jsonb end) into result;
+ if admin then
+ result:=result||jsonb_build_object(
+ 'roles',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.workspace_roles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'positions',coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name) order by name) from public.staff_job_titles where workspace_id=p_workspace and active),'[]'::jsonb),
+ 'templates',coalesce((select jsonb_agg(to_jsonb(t) order by t.title) from public.training_templates t where t.workspace_id=p_workspace),'[]'::jsonb),
+ 'report',coalesce((select jsonb_agg(to_jsonb(x) order by x.name) from (
+ select m.user_id,coalesce(pr.full_name,pr.email,'Colaborador') name,
+ count(distinct r.id) total,count(distinct r.id) filter(where pg.completed_at is not null) completed
+ from public.workspace_members m join public.training_templates t on t.workspace_id=m.workspace_id and t.active and (t.role_id=m.role_id or t.position_id=m.job_title_id)
+ join public.training_resources r on r.workspace_id=m.workspace_id and r.id=any(t.resource_ids) and r.active
+ left join public.knowledge_articles a on r.source_kind='article' and a.id=r.source_id and a.workspace_id=m.workspace_id and a.status='published'
+ left join public.knowledge_documents d on r.source_kind='document' and d.id=r.source_id and d.workspace_id=m.workspace_id and d.status='published'
+ left join public.training_progress pg on pg.workspace_id=m.workspace_id and pg.user_id=m.user_id and pg.resource_id=r.id and pg.version_id=coalesce(a.active_version_id,d.version_id)
+ left join public.profiles pr on pr.id=m.user_id where m.workspace_id=p_workspace and m.active group by m.user_id,pr.full_name,pr.email
+ )x),'[]'::jsonb));
+ end if; return result;
+end $$;
+
+create or replace function private.jira_assistant_module_allowed(w uuid,u uuid,k text) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select coalesce((select case k
+ when 'knowledge' then private.member_has_permission(w,u,'view_knowledge')
+ when 'training' then private.member_has_permission(w,u,'view_training')
+ when 'documents' then private.member_has_permission(w,u,'view_knowledge')
+ when 'assistant' then true
+ when 'mentioned' then true
+ when 'helpdesk' then coalesce(s.helpdesk_enabled,true)
+ when 'image-compressor' then private.member_has_permission(w,u,'use_image_compressor')
+ when 'partners' then private.member_has_permission(w,u,'view_partners')
+ when 'mytasks' then not portal and m.role<>'consulta' and private.member_has_permission(w,u,'view_tickets')
+ when 'vacations' then not portal and (private.member_has_permission(w,u,'view_vacations') or private.member_has_permission(w,u,'manage_vacations'))
+ when 'settings' then not portal and private.member_has_permission(w,u,'manage_settings')
+ when 'team' then dashboard and private.member_has_permission(w,u,'manage_staff')
+ when 'catalogs' then dashboard and private.member_has_permission(w,u,'manage_ticket_fields')
+ when 'audit' then dashboard and m.role='superadmin'
+ when 'create' then dashboard and private.member_has_permission(w,u,'view_tickets') and private.member_has_permission(w,u,'create_tickets')
+ when 'board' then dashboard and private.member_has_permission(w,u,'view_tickets')
+ when 'backlog' then dashboard and private.member_has_permission(w,u,'view_tickets')
+ when 'timeline' then dashboard and private.member_has_permission(w,u,'view_tickets')
+ when 'overview' then dashboard
+ when 'reports' then dashboard
+ else false end
+ from public.workspace_members m left join public.workspace_roles r on r.id=m.role_id and r.workspace_id=w
+ left join public.workspace_settings s on s.workspace_id=w
+ cross join lateral (select coalesce(r.code='helpdesk_requester',false) and coalesce(s.helpdesk_enabled,true) portal) p
+ cross join lateral (select not p.portal and private.member_has_permission(w,u,'view_dashboard') dashboard) d
+ where m.workspace_id=w and m.user_id=u and m.active and (auth.uid() is null or auth.uid()=u)),false)
+$$;
+
+create or replace function public.jira_assistant_context(p_workspace uuid,p_user uuid,p_question text) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare q text:=translate(lower(p_question),'áéíóúüñ','aeiouun'); sources jsonb; guides jsonb; begin
+ if not exists(select 1 from public.workspace_members where workspace_id=p_workspace and user_id=p_user and active) then raise exception 'Miembro activo requerido' using errcode='42501'; end if;
+ with g(k,title,terms,body) as (values
+ ('board','Tablero','tickets creados|ver tickets|lista de tickets|tablero|buscar tickets|consultar tickets|tickets cerrados','Abre Tablero en el menú. Selecciona un producto autorizado o Todos los autorizados; usa los filtros y abre un ticket para revisar sus detalles y comentarios.'),
+ ('create','Crear ticket','crear ticket|nuevo ticket|agregar ticket|registrar ticket|levantar ticket','En Tablero utiliza Nuevo ticket o Crear, selecciona el producto autorizado y completa el formulario.'),
+ ('backlog','Backlog / Sprints','backlog|sprint|planificar|pendientes de planificacion','Abre Backlog / Sprints en el menú; selecciona el sprint para consultar su planificación y actividades o el backlog para revisar pendientes.'),
+ ('timeline','Cronograma','cronograma|calendario de tickets|fechas de entrega','Abre Cronograma para consultar las fechas de los tickets autorizados.'),
+ ('overview','Resumen','resumen|dashboard|indicadores','Abre Resumen para consultar indicadores de trabajo de los productos autorizados.'),
+ ('reports','Reportes / AI','reportes|estadisticas|informes','Abre Reportes / AI para consultar los reportes disponibles.'),
+ ('knowledge','Knowledge','knowledge|articulos|procedimientos|manuales','Abre Knowledge y selecciona Artículos para consultar publicaciones autorizadas.'),
+ ('documents','Documentos','documentos|archivos publicados|pdf','Abre Knowledge y selecciona Documentos; puedes buscar y previsualizar los archivos publicados autorizados.'),
+ ('training','Capacitación','capacitacion|formacion|curso|lecturas obligatorias','Abre Capacitación en el menú lateral para consultar tus lecturas asignadas y registrar el progreso.'),
+ ('image-compressor','Compresor de imágenes','comprimir|compresor|compresion|optimizar imagenes','Abre Compresor de imágenes; escribe un nombre de grupo opcional y añade las imágenes.'),
+ ('helpdesk','Helpdesk / Mis solicitudes','helpdesk|soporte|solicitud de soporte|mis solicitudes','Abre Helpdesk o Mis solicitudes en el menú para consultar o crear solicitudes de soporte.'),
+ ('mytasks','Mis tareas','mis tareas|tickets asignados|mis tickets','Abre Mis tareas para consultar tus actividades.'),
+ ('mentioned','Mencionados','menciones|mencionados','Abre Mencionados para revisar los tickets o solicitudes en que se te ha mencionado.'),
+ ('vacations','Vacaciones','vacaciones|solicitar vacaciones|dias libres','Abre Vacaciones para consultar tus solicitudes y las opciones disponibles.'),
+ ('team','Staff y Roles','staff|roles|puestos|colaboradores|usuarios','Abre Staff y Roles para gestionar los usuarios, puestos y roles según tus permisos.'),
+ ('catalogs','Campos y módulos','campos|catalogos|modulos de tickets','Abre Campos y módulos para administrar los catálogos autorizados.'),
+ ('audit','Bitácora y sesiones','bitacora|sesiones|auditoria','Abre Bitácora y sesiones para revisar la actividad disponible.'),
+ ('partners','Socios','socios|expedientes','Abre Socios para consultar los expedientes disponibles.'),
+ ('settings','Configuración','configuracion|ajustes','Abre Configuración desde el menú lateral para revisar los ajustes autorizados.'),
+ ('assistant','Asistente','asistente|trobbu ai','Abre Asistente para seleccionar Knowledge o Knowledge + Jira.')
+ ) select coalesce(jsonb_agg(jsonb_build_object('module_key',k,'title',case when private.jira_assistant_module_allowed(p_workspace,p_user,k) then title end,'content',case when private.jira_assistant_module_allowed(p_workspace,p_user,k) then body end,'terms',terms,'version','Guía','allowed',private.jira_assistant_module_allowed(p_workspace,p_user,k)) order by k),'[]'::jsonb) into guides from g;
+ with terms as (select distinct x from regexp_split_to_table(q,'[^a-z0-9-]+') x where length(x)>=3 and x not in ('que','para','con','los','las','del','una','por','como','donde','hay','tiene','tener','quiero','necesito','ticket','tickets','actividad','actividades','trabajo','trabajado','existe','duplicado','duplicados','sobre','este','esta','esto','informacion','puedes','puede','saber','cual','cuales','ver','buscar','creados','jira','trobbu','son','estan','esta','todos','todas','dame','lista','listar','muestra','mostrar','cuantos','cuantas','actual','activo','activos','sprint','backlog','vencidos','vencido','cerrados','cerrado','pendientes','pendiente','planificados','planificado')),
+ allowed as (
+ select t.*,s.name sprint_name,s.status::text sprint_state,s.end_date sprint_end, p.name product_name,
+ translate(lower(concat_ws(' ',t.ticket_key,t.title,t.description,array_to_string(t.labels,' '))),'áéíóúüñ','aeiouun') haystack
+ from public.tickets t join public.products p on p.id=t.product_id and p.workspace_id=t.workspace_id left join public.sprints s on s.id=t.sprint_id and s.workspace_id=t.workspace_id
+ where t.workspace_id=p_workspace and private.member_has_permission(p_workspace,p_user,'view_tickets') and private.member_has_product_access(p_workspace,p_user,t.product_id) and (private.jira_assistant_module_allowed(p_workspace,p_user,'board') or (private.jira_assistant_module_allowed(p_workspace,p_user,'mytasks') and p_user in (t.reporter_id,t.dev_owner_id,t.qa_owner_id)))
+ ), ranked as (
+ select a.*,case when a.ticket_key is not null and strpos(q,lower(a.ticket_key))>0 then 100 else 0 end
+ + (select coalesce(sum(case when strpos(translate(lower(a.title),'áéíóúüñ','aeiouun'),x)>0 then 5 when strpos(a.haystack,x)>0 then 2 else 1 end),0) from terms where strpos(a.haystack,x)>0 or exists(select 1 from public.ticket_comments c where c.ticket_id=a.id and strpos(translate(lower(c.body),'áéíóúüñ','aeiouun'),x)>0)) score
+ from allowed a
+ ), picked as (
+ select * from ranked where score>0 or (not exists(select 1 from terms) and ((q~'vencid' and status<>'closed' and due_date<(now() at time zone 'America/Merida')::date) or (q~'sprint' and sprint_state='active') or (q~'backlog' and sprint_id is null and status<>'closed') or (q~'cerrad' and status='closed')))
+ order by score desc,updated_at desc,id limit 16
+ )
+ select coalesce(jsonb_agg(jsonb_build_object('ticket_id',a.id,'title',coalesce(a.ticket_key,'Ticket')||' · '||a.title,'version',a.status::text,'published_at',a.updated_at,'content',
+ concat_ws(E'\n','Clave: '||a.ticket_key,'Producto: '||a.product_name,'Estado: '||a.status::text,'Sprint: '||coalesce(a.sprint_name,'Sin sprint'),'Estado del sprint: '||coalesce(a.sprint_state,'No planificado'),'Entrega: '||coalesce(a.due_date::text,'Sin fecha'),'Vencido: '||case when a.status<>'closed' and a.due_date<(now() at time zone 'America/Merida')::date then 'Sí' else 'No' end,'Descripción: '||left(coalesce(a.description,''),4500),'Historial de estados: '||coalesce((select string_agg(concat_ws(' ',x.from_value,'→',x.to_value,x.created_at::date),'; ' order by x.created_at) from (select from_value,to_value,created_at from public.ticket_activity where ticket_id=a.id and action='status_changed' order by created_at desc limit 10)x),'Sin transiciones registradas'),'Comentarios recientes: '||coalesce((select string_agg(left(c.body,1000),E'\n' order by c.created_at) from (select body,created_at from public.ticket_comments where ticket_id=a.id order by created_at desc limit 5)c),'Sin comentarios'))) order by a.score desc,a.updated_at desc),'[]'::jsonb) into sources from picked a;
+ return jsonb_build_object('sources',sources,'guides',guides,'hash',md5(sources::text||guides::text));
+end $$;
+-- The original Knowledge RLS is deliberately unchanged. Training readers use a narrow, versioned endpoint.
+create or replace function private.training_source_allowed(w uuid,u uuid,k text,sid uuid,rules jsonb)
+returns boolean language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select exists(
+ select 1 from public.training_resources r
+ join public.workspace_members m on m.workspace_id=r.workspace_id and m.user_id=u and m.active
+ where r.workspace_id=w and r.source_kind=k and r.source_id=sid and r.active
+ and private.training_assigned(w,u,r.id)
+ and (rules->>'mode'='workspace' or (rules->>'mode'='restricted' and (rules->'users' ? u::text or rules->'roles' ? m.role_id::text or rules->'positions' ? m.job_title_id::text)))
+ )
+$$;
+revoke all on function private.training_source_allowed(uuid,uuid,text,uuid,jsonb) from public,anon,authenticated;
+create or replace function public.training_read_resource(p_workspace uuid,p_resource uuid,p_version uuid)
+returns jsonb language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); r public.training_resources%rowtype; result jsonb; begin
+ if u is null or not private.training_assigned(p_workspace,u,p_resource) then raise exception 'Capacitación no asignada' using errcode='42501'; end if;
+ select * into r from public.training_resources where id=p_resource and workspace_id=p_workspace and active;
+ if not found then raise exception 'Recurso no disponible' using errcode='42501'; end if;
+ if r.source_kind='document' then
+ select jsonb_build_object('kind','document','document',jsonb_build_object('id',d.id,'workspace_id',d.workspace_id,'title',d.title,'file_name',d.file_name,'extension',d.extension,'size_bytes',d.size_bytes,'version_id',d.version_id,'version_number',d.version_number,'storage_path',d.storage_path))
+ into result from public.knowledge_documents d
+ where d.id=r.source_id and d.workspace_id=p_workspace and d.version_id=p_version and d.status='published' and d.processing_state='ready'
+ and private.training_source_allowed(p_workspace,u,'document',d.id,d.access_rules);
+ elsif r.source_kind='article' then
+ select jsonb_build_object('kind','article','article',jsonb_build_object('id',a.id,'title',v.title,'workspace_id',a.workspace_id),
+ 'version',jsonb_build_object('id',v.id,'article_id',v.article_id,'title',v.title,'summary',v.summary,'content',v.content,'content_blocks',v.content_blocks,'version_number',v.version_number,'published_at',v.published_at,'status',v.status),
+ 'media',coalesce((select jsonb_agg(jsonb_build_object('id',km.id,'storage_path',km.storage_path,'file_name',km.file_name,'mime_type',km.mime_type,'size_bytes',km.size_bytes,'width',km.width,'height',km.height) order by km.created_at) from public.knowledge_media km where km.article_id=a.id and km.workspace_id=p_workspace and v.content_blocks @> jsonb_build_array(jsonb_build_object('type','image','media_id',km.id::text))),'[]'::jsonb))
+ into result from public.knowledge_articles a join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=p_workspace
+ where a.id=r.source_id and a.workspace_id=p_workspace and v.id=p_version and a.status='published' and v.status='published'
+ and private.training_source_allowed(p_workspace,u,'article',a.id,a.access_rules);
+ end if;
+ if result is null then raise exception 'Recurso no disponible, sin permiso o versión sustituida' using errcode='42501';end if;
+ return result;
+end $$;
+revoke all on function public.training_read_resource(uuid,uuid,uuid) from public,anon;
+grant execute on function public.training_read_resource(uuid,uuid,uuid) to authenticated;
+-- Only exact file paths in currently published, assigned resources can be read.
+create or replace function private.training_storage_read(p_bucket text,p_path text) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select coalesce(case
+ when auth.uid() is null then false
+ when p_bucket='knowledge-documents' then exists(select 1 from public.knowledge_documents d where d.storage_path=p_path and d.status='published' and d.processing_state='ready' and private.training_source_allowed(d.workspace_id,auth.uid(),'document',d.id,d.access_rules))
+ when p_bucket='jira-evidence' then exists(select 1 from public.knowledge_media km join public.knowledge_articles a on a.id=km.article_id and a.workspace_id=km.workspace_id join public.knowledge_article_versions v on v.id=a.active_version_id and v.article_id=a.id and v.workspace_id=a.workspace_id where km.storage_path=p_path and a.status='published' and v.status='published' and v.content_blocks @> jsonb_build_array(jsonb_build_object('type','image','media_id',km.id::text)) and private.training_source_allowed(a.workspace_id,auth.uid(),'article',a.id,a.access_rules))
+ else false end,false)
+$$;
+revoke all on function private.training_storage_read(text,text) from public,anon;
+grant execute on function private.training_storage_read(text,text) to authenticated;
+drop policy if exists training_assigned_storage_read on storage.objects;
+create policy training_assigned_storage_read on storage.objects for select to authenticated using(bucket_id in ('knowledge-documents','jira-evidence') and private.training_storage_read(bucket_id,name));
+notify pgrst,'reload schema';
+
+commit;
