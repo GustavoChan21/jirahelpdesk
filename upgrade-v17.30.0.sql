@@ -2079,3 +2079,85 @@ grant execute on function public.training_config(uuid,text,jsonb),public.trainin
 notify pgrst,'reload schema';
 
 commit;
+
+
+begin;
+-- v17.30.66: explicit Jira assistant permission.
+create or replace function private.role_default_permission(p_role public.app_role,p_permission text)
+returns boolean language sql immutable security invoker set search_path=public,pg_temp as $$
+select case
+when p_role='superadmin' then true
+when p_permission='use_assistant_jira' then p_role='dev'
+when p_permission='view_training' then true
+when p_permission='view_vacations' then p_role in ('admin','pm','dev','qa','consulta')
+when p_permission='request_vacations' then p_role in ('admin','pm','dev','qa')
+when p_role='admin' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk','manage_staff','manage_products','manage_settings','use_image_compressor')
+when p_role='pm' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','delete_tickets','manage_sprints','qa_review','manage_helpdesk')
+when p_role='dev' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets')
+when p_role='qa' then p_permission in ('view_dashboard','view_tickets','create_tickets','edit_tickets','qa_review')
+when p_role='consulta' then p_permission in ('view_dashboard','view_tickets')
+else false end;
+$$;
+create or replace function public.jira_assistant_context(p_workspace uuid,p_user uuid,p_question text) returns jsonb
+language plpgsql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare q text:=translate(lower(p_question),'áéíóúüñ','aeiouun'); sources jsonb; guides jsonb; begin
+ if not exists(select 1 from public.workspace_members where workspace_id=p_workspace and user_id=p_user and active) then raise exception 'Miembro activo requerido' using errcode='42501'; end if;
+ if not private.member_has_permission(p_workspace,p_user,'use_assistant_jira') then raise exception 'No tienes permiso para utilizar Asistente + Jira.' using errcode='42501'; end if;
+ with g(k,title,terms,body) as (values
+ ('board','Tablero','tickets creados|ver tickets|lista de tickets|tablero|buscar tickets|consultar tickets|tickets cerrados','Abre Tablero en el menú. Selecciona un producto autorizado o Todos los autorizados; usa los filtros y abre un ticket para revisar sus detalles y comentarios.'),
+ ('create','Crear ticket','crear ticket|nuevo ticket|agregar ticket|registrar ticket|levantar ticket','En Tablero utiliza Nuevo ticket o Crear, selecciona el producto autorizado y completa el formulario.'),
+ ('backlog','Backlog / Sprints','backlog|sprint|planificar|pendientes de planificacion','Abre Backlog / Sprints en el menú; selecciona el sprint para consultar su planificación y actividades o el backlog para revisar pendientes.'),
+ ('timeline','Cronograma','cronograma|calendario de tickets|fechas de entrega','Abre Cronograma para consultar las fechas de los tickets autorizados.'),
+ ('overview','Resumen','resumen|dashboard|indicadores','Abre Resumen para consultar indicadores de trabajo de los productos autorizados.'),
+ ('reports','Reportes / AI','reportes|estadisticas|informes','Abre Reportes / AI para consultar los reportes disponibles.'),
+ ('knowledge','Knowledge','knowledge|articulos|procedimientos|manuales','Abre Knowledge y selecciona Artículos para consultar publicaciones autorizadas.'),
+ ('documents','Documentos','documentos|archivos publicados|pdf','Abre Knowledge y selecciona Documentos; puedes buscar y previsualizar los archivos publicados autorizados.'),
+ ('training','Capacitación','capacitacion|formacion|curso|lecturas obligatorias','Abre Capacitación en el menú lateral para consultar tus lecturas asignadas y registrar el progreso.'),
+ ('image-compressor','Compresor de imágenes','comprimir|compresor|compresion|optimizar imagenes','Abre Compresor de imágenes; escribe un nombre de grupo opcional y añade las imágenes.'),
+ ('helpdesk','Helpdesk / Mis solicitudes','helpdesk|soporte|solicitud de soporte|mis solicitudes','Abre Helpdesk o Mis solicitudes en el menú para consultar o crear solicitudes de soporte.'),
+ ('mytasks','Mis tareas','mis tareas|tickets asignados|mis tickets','Abre Mis tareas para consultar tus actividades.'),
+ ('mentioned','Mencionados','menciones|mencionados','Abre Mencionados para revisar los tickets o solicitudes en que se te ha mencionado.'),
+ ('vacations','Vacaciones','vacaciones|solicitar vacaciones|dias libres','Abre Vacaciones para consultar tus solicitudes y las opciones disponibles.'),
+ ('team','Staff y Roles','staff|roles|puestos|colaboradores|usuarios','Abre Staff y Roles para gestionar los usuarios, puestos y roles según tus permisos.'),
+ ('catalogs','Campos y módulos','campos|catalogos|modulos de tickets','Abre Campos y módulos para administrar los catálogos autorizados.'),
+ ('audit','Bitácora y sesiones','bitacora|sesiones|auditoria','Abre Bitácora y sesiones para revisar la actividad disponible.'),
+ ('partners','Socios','socios|expedientes','Abre Socios para consultar los expedientes disponibles.'),
+ ('settings','Configuración','configuracion|ajustes','Abre Configuración desde el menú lateral para revisar los ajustes autorizados.'),
+ ('assistant','Asistente','asistente|trobbu ai','Abre Asistente para seleccionar Knowledge o Knowledge + Jira.')
+ ) select coalesce(jsonb_agg(jsonb_build_object('module_key',k,'title',case when private.jira_assistant_module_allowed(p_workspace,p_user,k) then title end,'content',case when private.jira_assistant_module_allowed(p_workspace,p_user,k) then body end,'terms',terms,'version','Guía','allowed',private.jira_assistant_module_allowed(p_workspace,p_user,k)) order by k),'[]'::jsonb) into guides from g;
+ with terms as (select distinct x from regexp_split_to_table(q,'[^a-z0-9-]+') x where length(x)>=3 and x not in ('que','para','con','los','las','del','una','por','como','donde','hay','tiene','tener','quiero','necesito','ticket','tickets','actividad','actividades','trabajo','trabajado','existe','duplicado','duplicados','sobre','este','esta','esto','informacion','puedes','puede','saber','cual','cuales','ver','buscar','creados','jira','trobbu','son','estan','esta','todos','todas','dame','lista','listar','muestra','mostrar','cuantos','cuantas','actual','activo','activos','sprint','backlog','vencidos','vencido','cerrados','cerrado','pendientes','pendiente','planificados','planificado')),
+ allowed as (
+ select t.*,s.name sprint_name,s.status::text sprint_state,s.end_date sprint_end, p.name product_name,
+ translate(lower(concat_ws(' ',t.ticket_key,t.title,t.description,array_to_string(t.labels,' '))),'áéíóúüñ','aeiouun') haystack
+ from public.tickets t join public.products p on p.id=t.product_id and p.workspace_id=t.workspace_id left join public.sprints s on s.id=t.sprint_id and s.workspace_id=t.workspace_id
+ where t.workspace_id=p_workspace and private.member_has_permission(p_workspace,p_user,'view_tickets') and private.member_has_product_access(p_workspace,p_user,t.product_id) and (private.jira_assistant_module_allowed(p_workspace,p_user,'board') or (private.jira_assistant_module_allowed(p_workspace,p_user,'mytasks') and p_user in (t.reporter_id,t.dev_owner_id,t.qa_owner_id)))
+ ), ranked as (
+ select a.*,case when a.ticket_key is not null and strpos(q,lower(a.ticket_key))>0 then 100 else 0 end
+ + (select coalesce(sum(case when strpos(translate(lower(a.title),'áéíóúüñ','aeiouun'),x)>0 then 5 when strpos(a.haystack,x)>0 then 2 else 1 end),0) from terms where strpos(a.haystack,x)>0 or exists(select 1 from public.ticket_comments c where c.ticket_id=a.id and strpos(translate(lower(c.body),'áéíóúüñ','aeiouun'),x)>0)) score
+ from allowed a
+ ), picked as (
+ select * from ranked where score>0 or (not exists(select 1 from terms) and ((q~'vencid' and status<>'closed' and due_date<(now() at time zone 'America/Merida')::date) or (q~'sprint' and sprint_state='active') or (q~'backlog' and sprint_id is null and status<>'closed') or (q~'cerrad' and status='closed')))
+ order by score desc,updated_at desc,id limit 16
+ )
+ select coalesce(jsonb_agg(jsonb_build_object('ticket_id',a.id,'title',coalesce(a.ticket_key,'Ticket')||' · '||a.title,'version',a.status::text,'published_at',a.updated_at,'content',
+ concat_ws(E'\n','Clave: '||a.ticket_key,'Producto: '||a.product_name,'Estado: '||a.status::text,'Sprint: '||coalesce(a.sprint_name,'Sin sprint'),'Estado del sprint: '||coalesce(a.sprint_state,'No planificado'),'Entrega: '||coalesce(a.due_date::text,'Sin fecha'),'Vencido: '||case when a.status<>'closed' and a.due_date<(now() at time zone 'America/Merida')::date then 'Sí' else 'No' end,'Descripción: '||left(coalesce(a.description,''),4500),'Historial de estados: '||coalesce((select string_agg(concat_ws(' ',x.from_value,'→',x.to_value,x.created_at::date),'; ' order by x.created_at) from (select from_value,to_value,created_at from public.ticket_activity where ticket_id=a.id and action='status_changed' order by created_at desc limit 10)x),'Sin transiciones registradas'),'Comentarios recientes: '||coalesce((select string_agg(left(c.body,1000),E'\n' order by c.created_at) from (select body,created_at from public.ticket_comments where ticket_id=a.id order by created_at desc limit 5)c),'Sin comentarios'))) order by a.score desc,a.updated_at desc),'[]'::jsonb) into sources from picked a;
+ return jsonb_build_object('sources',sources,'guides',guides,'hash',md5(sources::text||guides::text));
+end $$;
+create or replace function public.ai_chat_jira_allowed(p_workspace uuid,p_user uuid) returns boolean
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+ select private.member_has_permission(p_workspace,p_user,'use_assistant_jira')
+$$;
+revoke all on function public.ai_chat_jira_allowed(uuid,uuid) from public,anon,authenticated;
+grant execute on function public.ai_chat_jira_allowed(uuid,uuid) to service_role;
+revoke all on function public.jira_assistant_context(uuid,uuid,text) from public,anon,authenticated;
+grant execute on function public.jira_assistant_context(uuid,uuid,text) to service_role;
+
+drop policy if exists ai_chat_own_read on public.ai_chat_turns;
+create policy ai_chat_own_read on public.ai_chat_turns for select to authenticated using(not slack_quarantined and not quarantined and user_id=(select auth.uid()) and private.is_workspace_member(workspace_id) and ((assistant_scope<>'jira' and not exists(select 1 from jsonb_array_elements(sources) z where z ? 'ticket_id' or z ? 'module_key')) or private.member_has_permission(workspace_id,(select auth.uid()),'use_assistant_jira')) and not exists(select 1 from jsonb_array_elements(sources) x where not (case
+ when x ? 'ticket_id' then exists(select 1 from public.tickets t where t.id::text=x->>'ticket_id' and t.workspace_id=ai_chat_turns.workspace_id and private.has_workspace_permission(t.workspace_id,'view_tickets') and private.has_product_access(t.workspace_id,t.product_id) and (private.jira_assistant_module_allowed(t.workspace_id,(select auth.uid()),'board') or (private.jira_assistant_module_allowed(t.workspace_id,(select auth.uid()),'mytasks') and (select auth.uid()) in (t.reporter_id,t.dev_owner_id,t.qa_owner_id))))
+ when x ? 'module_key' then private.jira_assistant_module_allowed(ai_chat_turns.workspace_id,(select auth.uid()),x->>'module_key')
+ when x ? 'document_id' and x->>'document_id' is not null then exists(select 1 from public.knowledge_documents d where d.id::text=x->>'document_id' and d.version_id::text=x->>'version_id' and d.workspace_id=ai_chat_turns.workspace_id and d.status='published' and d.processing_state='ready' and private.knowledge_audience_v27(d.workspace_id,d.access_rules))
+ else exists(select 1 from public.knowledge_articles a where a.id::text=x->>'article_id' and a.workspace_id=ai_chat_turns.workspace_id and a.status='published' and private.knowledge_audience_v27(a.workspace_id,a.access_rules)) end)));
+notify pgrst,'reload schema';
+
+commit;

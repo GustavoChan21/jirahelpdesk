@@ -1,8 +1,8 @@
 {
   "name": "jira-interno-trobbu-github-pages",
   "private": true,
-  "version": "17.30.65",
-  "description": "Jira Interno TROBBU v17.30.65 — gestión de vacaciones y módulo Socios.",
+  "version": "17.30.66",
+  "description": "Jira Interno TROBBU v17.30.66 — gestión de vacaciones y módulo Socios.",
   "scripts": {
     "serve": "python3 -m http.server 8080"
   },
