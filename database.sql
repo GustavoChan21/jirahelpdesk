@@ -20688,3 +20688,59 @@ begin
 end $$;
 notify pgrst,'reload schema';
 commit;
+
+-- v17.30.71: vinculación opcional de fondeos al pago
+begin;
+-- New optional-allocation entrypoint: the payment and all explicit applications commit together.
+create or replace function public.infra_payment_funded(w uuid,c uuid,a numeric,cur text,fx numeric,paid date,ref text,evidence text,sources jsonb default '[]'::jsonb)
+returns public.infra_cycles language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.infra_cycles; item jsonb; fid uuid; amt numeric; seen uuid[]:='{}'; total numeric:=0; effective numeric;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ if a is null or a::text in ('NaN','Infinity','-Infinity') or a<=0 or a<>round(a,2) or cur is null or cur not in ('USD','MXN') or paid is null or paid>(now() at time zone 'America/Merida')::date then raise exception 'Datos de pago inválidos';end if;
+ if cur='MXN' then fx:=1;end if;
+ if fx is null or fx::text in ('NaN','Infinity','-Infinity') or fx<=0 or fx<>round(fx,6) then raise exception 'Tipo de cambio inválido';end if;
+ if evidence is not null and split_part(evidence,'/',1)<>w::text then raise exception 'Evidencia fuera del workspace';end if;
+ if sources is null or jsonb_typeof(sources)<>'array' then raise exception 'Fondeos inválidos';end if;
+ if jsonb_array_length(sources)>100 then raise exception 'Máximo 100 fondeos por pago';end if;
+ effective:=private.infra_mxn(a,cur,fx);
+ for item in select value from jsonb_array_elements(sources) loop
+  if jsonb_typeof(item)<>'object' or jsonb_typeof(item->'fund_id') is distinct from 'string' or jsonb_typeof(item->'amount_mxn') is distinct from 'number' then raise exception 'Selecciona un fondeo y su importe en MXN';end if;
+  fid:=(item->>'fund_id')::uuid;amt:=(item->>'amount_mxn')::numeric;
+  if fid is null or amt is null or amt<=0 or amt<>round(amt,2) or fid=any(seen) then raise exception 'Fondeo duplicado o importe inválido';end if;
+  seen:=array_append(seen,fid);total:=total+amt;
+  if total>effective then raise exception 'El importe aplicado supera el total del pago';end if;
+ end loop;
+ update public.infra_cycles set paid_on=paid,paid_by=auth.uid(),paid_amount=a,paid_currency=cur,paid_fx=fx,payment_reference=left(coalesce(ref,''),500),payment_evidence=evidence
+ where workspace_id=w and id=c and paid_on is null returning * into r;
+ if r.id is null then raise exception 'Pago ya registrado o inexistente';end if;
+ -- infra_allocate checks authorization, workspace, receipt, and available balance under the same lock.
+ for item in select value from jsonb_array_elements(sources) loop
+  perform public.infra_allocate(w,c,(item->>'fund_id')::uuid,(item->>'amount_mxn')::numeric);
+ end loop;
+ perform private.infra_generate(w);
+ return r;
+end $$;
+revoke all on function public.infra_payment_funded(uuid,uuid,numeric,text,numeric,date,text,text,jsonb) from public,anon,authenticated;
+grant execute on function public.infra_payment_funded(uuid,uuid,numeric,text,numeric,date,text,text,jsonb) to authenticated;
+-- Receiving new funds must not silently assign them to a payment whose source was intentionally left optional.
+-- The existing explicit "Conciliar pendientes" RPC remains available for opt-in FIFO reconciliation.
+create or replace function public.infra_fund(w uuid,f uuid,label text,req_date date,req_amount numeric,req_cur text,req_fx numeric,rec_date date,rec_amount numeric,rec_cur text,rec_fx numeric,ref text,evidence text) returns public.infra_funds language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.infra_funds;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ if evidence is not null and split_part(evidence,'/',1)<>w::text then raise exception 'Evidencia fuera del workspace';end if;
+ if rec_date is not null and (rec_date>(now() at time zone 'America/Merida')::date or rec_date<req_date) then raise exception 'Fecha de fondeo inválida'; end if;
+ -- Old requests in USD can still be confirmed in MXN. New requests and receipts are MXN only.
+ if (f is null and (req_cur is distinct from 'MXN' or req_fx is distinct from 1)) or (rec_date is not null and (rec_cur is distinct from 'MXN' or rec_fx is distinct from 1)) then raise exception 'Los fondeos internos deben registrarse en MXN';end if;
+ if f is null then
+ insert into public.infra_funds(workspace_id,label,requested_on,requested_amount,requested_currency,requested_fx,received_on,received_amount,received_currency,received_fx,reference,evidence_path) values(w,label,req_date,req_amount,req_cur,req_fx,rec_date,rec_amount,rec_cur,rec_fx,coalesce(ref,''),evidence) returning * into r;
+ else
+ update public.infra_funds set received_on=rec_date,received_amount=rec_amount,received_currency=rec_cur,received_fx=rec_fx,reference=coalesce(ref,''),evidence_path=coalesce(evidence,evidence_path) where workspace_id=w and id=f and received_on is null returning * into r;
+ end if;
+ if r.id is null then raise exception 'Fondeo inexistente o ya recibido';end if;return r;
+end $$;
+notify pgrst,'reload schema';
+commit;
