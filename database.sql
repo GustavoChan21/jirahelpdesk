@@ -20744,3 +20744,25 @@ begin
 end $$;
 notify pgrst,'reload schema';
 commit;
+
+-- v17.30.72: plantilla de correo de confirmación de pago
+begin;
+create table if not exists public.infra_mail_templates (
+ workspace_id uuid primary key references public.workspaces(id) on delete cascade,
+ subject text not null check(char_length(btrim(subject)) between 1 and 300 and position(chr(10) in subject)=0 and position(chr(13) in subject)=0),
+ body text not null check(char_length(btrim(body)) between 1 and 12000),
+ updated_by uuid not null default auth.uid(),
+ updated_at timestamptz not null default now()
+);
+alter table public.infra_mail_templates enable row level security;
+revoke all on public.infra_mail_templates from public,anon,authenticated;
+grant select,insert,update on public.infra_mail_templates to authenticated;
+create policy infra_mail_template_read on public.infra_mail_templates for select to authenticated
+ using(private.infra_can(workspace_id,(select auth.uid()),false));
+create policy infra_mail_template_insert on public.infra_mail_templates for insert to authenticated
+ with check(private.infra_can(workspace_id,(select auth.uid()),true) and updated_by=(select auth.uid()));
+create policy infra_mail_template_update on public.infra_mail_templates for update to authenticated
+ using(private.infra_can(workspace_id,(select auth.uid()),true))
+ with check(private.infra_can(workspace_id,(select auth.uid()),true) and updated_by=(select auth.uid()));
+notify pgrst,'reload schema';
+commit;
