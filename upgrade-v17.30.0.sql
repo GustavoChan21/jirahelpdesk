@@ -2377,3 +2377,110 @@ revoke all on function private.infra_service_validate() from public,anon,authent
 notify pgrst,'reload schema';
 commit;
 
+
+-- v17.30.69: firma personal, historial de exportaciones y conciliación MXN
+begin;
+-- Signatures belong to each authenticated requester, not to a shared workspace.
+create table if not exists public.infra_signatures (
+ workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+ png_base64 text not null check(length(png_base64) between 24 and 700000 and png_base64 ~ '^iVBORw0KGgo[A-Za-z0-9+/=]+$'),
+ width integer not null check(width between 1 and 1200),height integer not null check(height between 1 and 1200),
+ updated_at timestamptz not null default now(),primary key(workspace_id,user_id)
+);
+alter table public.infra_signatures enable row level security;
+revoke all on public.infra_signatures from public,anon,authenticated;
+grant select,insert,update,delete on public.infra_signatures to authenticated;
+drop policy if exists own_infra_signature on public.infra_signatures;
+create policy own_infra_signature on public.infra_signatures for all to authenticated
+ using(user_id=(select auth.uid()) and private.infra_can(workspace_id,(select auth.uid()),true))
+ with check(user_id=(select auth.uid()) and private.infra_can(workspace_id,(select auth.uid()),true));
+-- Append-only log of actually generated workbooks. Legacy requests remain intact.
+create table if not exists public.infra_exports (
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null, cycle_id uuid not null,
+ generated_by uuid not null, generated_name text not null, generated_at timestamptz not null default now(),
+ amount_mxn numeric(16,2) not null, source_amount numeric(16,2) not null,source_currency text not null,fx numeric(16,6) not null,
+ signed boolean not null default false,
+ foreign key(workspace_id,cycle_id) references public.infra_cycles(workspace_id,id)
+);
+create index if not exists infra_exports_scope on public.infra_exports(workspace_id,cycle_id,generated_at desc);
+alter table public.infra_exports enable row level security;
+revoke all on public.infra_exports from public,anon,authenticated;
+grant select on public.infra_exports to authenticated;
+drop policy if exists infra_export_read on public.infra_exports;
+create policy infra_export_read on public.infra_exports for select to authenticated using(private.infra_can(workspace_id,(select auth.uid()),false));
+create or replace function public.infra_log_export(w uuid,c uuid,with_signature boolean) returns uuid language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.infra_cycles; x uuid;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ select * into r from public.infra_cycles where workspace_id=w and id=c and requested_on is not null;
+ if r.id is null then raise exception 'Solicitud no encontrada';end if;
+ if with_signature and (r.requested_by is distinct from auth.uid() or not exists(select 1 from public.infra_signatures where workspace_id=w and user_id=auth.uid())) then raise exception 'Solo el solicitante puede firmar su propia solicitud';end if;
+ insert into public.infra_exports(workspace_id,cycle_id,generated_by,generated_name,amount_mxn,source_amount,source_currency,fx,signed)
+ values(w,c,auth.uid(),coalesce((select full_name from public.profiles where id=auth.uid()),'Usuario'),private.infra_mxn(r.request_amount,r.request_currency,r.request_fx),r.request_amount,r.request_currency,r.request_fx,coalesce(with_signature,false)) returning id into x;
+ return x;
+end $$;
+revoke all on function public.infra_log_export(uuid,uuid,boolean) from public,anon;
+grant execute on function public.infra_log_export(uuid,uuid,boolean) to authenticated;
+-- Automatic matching, oldest received funds and paid cycles first. Existing allocations are never removed.
+create or replace function private.infra_auto_allocate(w uuid) returns void language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare p record; f record; need numeric; avail numeric; amt numeric;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ for p in select c.id,private.infra_mxn(c.paid_amount,c.paid_currency,c.paid_fx)-coalesce((select sum(a.amount_mxn) from public.infra_allocations a where a.cycle_id=c.id),0) remaining from public.infra_cycles c where c.workspace_id=w and c.paid_on is not null order by c.paid_on,c.created_at,c.id loop
+  need:=p.remaining; if need<=0 then continue;end if;
+  for f in select b.id,private.infra_mxn(b.received_amount,b.received_currency,b.received_fx)-coalesce((select sum(a.amount_mxn) from public.infra_allocations a where a.fund_id=b.id),0) remaining from public.infra_funds b where b.workspace_id=w and b.received_on is not null order by b.received_on,b.created_at,b.id loop
+   avail:=f.remaining; if avail<=0 then continue;end if; amt:=least(need,avail);
+   insert into public.infra_allocations(workspace_id,cycle_id,fund_id,amount_mxn,created_by) values(w,p.id,f.id,amt,auth.uid()) on conflict(cycle_id,fund_id) do update set amount_mxn=infra_allocations.amount_mxn+excluded.amount_mxn;
+   need:=need-amt;exit when need<=0;
+  end loop;
+ end loop;
+end $$;
+revoke all on function private.infra_auto_allocate(uuid) from public,anon,authenticated;
+create or replace function public.infra_reconcile(w uuid) returns void language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$begin perform private.infra_auto_allocate(w);end $$;
+revoke all on function public.infra_reconcile(uuid) from public,anon;
+grant execute on function public.infra_reconcile(uuid) to authenticated;
+create or replace function public.infra_payment(w uuid,c uuid,a numeric,cur text,fx numeric,paid date,ref text,evidence text) returns public.infra_cycles language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.infra_cycles;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ if a is null or a<=0 or cur not in('USD','MXN') or fx is null or fx<=0 or paid is null or paid>(now() at time zone 'America/Merida')::date then raise exception 'Datos de pago inválidos';end if;
+ if evidence is not null and split_part(evidence,'/',1)<>w::text then raise exception 'Evidencia fuera del workspace';end if;
+ update public.infra_cycles set paid_on=paid,paid_by=auth.uid(),paid_amount=a,paid_currency=cur,paid_fx=fx,payment_reference=left(coalesce(ref,''),500),payment_evidence=evidence
+ where workspace_id=w and id=c and paid_on is null returning * into r;
+ if r.id is null then raise exception 'Pago ya registrado o inexistente';end if;
+ perform private.infra_generate(w);perform private.infra_auto_allocate(w);return r;
+end $$;
+create or replace function public.infra_fund(w uuid,f uuid,label text,req_date date,req_amount numeric,req_cur text,req_fx numeric,rec_date date,rec_amount numeric,rec_cur text,rec_fx numeric,ref text,evidence text) returns public.infra_funds language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare r public.infra_funds;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ if evidence is not null and split_part(evidence,'/',1)<>w::text then raise exception 'Evidencia fuera del workspace';end if;
+ if rec_date is not null and (rec_date>(now() at time zone 'America/Merida')::date or rec_date<req_date) then raise exception 'Fecha de fondeo inválida'; end if;
+ -- Old requests in USD can still be confirmed in MXN. New requests and receipts are MXN only.
+ if (f is null and (req_cur is distinct from 'MXN' or req_fx is distinct from 1)) or (rec_date is not null and (rec_cur is distinct from 'MXN' or rec_fx is distinct from 1)) then raise exception 'Los fondeos internos deben registrarse en MXN';end if;
+ if f is null then
+ insert into public.infra_funds(workspace_id,label,requested_on,requested_amount,requested_currency,requested_fx,received_on,received_amount,received_currency,received_fx,reference,evidence_path) values(w,label,req_date,req_amount,req_cur,req_fx,rec_date,rec_amount,rec_cur,rec_fx,coalesce(ref,''),evidence) returning * into r;
+ else
+ update public.infra_funds set received_on=rec_date,received_amount=rec_amount,received_currency=rec_cur,received_fx=rec_fx,reference=coalesce(ref,''),evidence_path=coalesce(evidence,evidence_path) where workspace_id=w and id=f and received_on is null returning * into r;
+ end if;
+ if r.id is null then raise exception 'Fondeo inexistente o ya recibido';end if;if r.received_on is not null then perform private.infra_auto_allocate(w);end if;return r;
+end $$;
+create or replace function public.infra_allocate(w uuid,c uuid,f uuid,a numeric) returns public.infra_allocations language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare p public.infra_cycles; b public.infra_funds; r public.infra_allocations; u numeric; v numeric;
+begin
+ if auth.uid() is null or not private.infra_can(w,auth.uid(),true) then raise exception 'Sin permiso' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ select * into p from public.infra_cycles where workspace_id=w and id=c and paid_on is not null for update;
+ select * into b from public.infra_funds where workspace_id=w and id=f and received_on is not null for update;
+ if p.id is null or b.id is null or a is null or a<=0 then raise exception 'Selecciona un pago y un fondeo recibido válidos';end if;
+ select coalesce(sum(amount_mxn),0) into u from public.infra_allocations where cycle_id=c;
+ select coalesce(sum(amount_mxn),0) into v from public.infra_allocations where fund_id=f;
+ if a>private.infra_mxn(p.paid_amount,p.paid_currency,p.paid_fx)-u or a>private.infra_mxn(b.received_amount,b.received_currency,b.received_fx)-v then raise exception 'El importe supera el saldo disponible del fondeo o el pago pendiente de conciliar';end if;
+ insert into public.infra_allocations(workspace_id,cycle_id,fund_id,amount_mxn,created_by) values(w,c,f,a,auth.uid()) on conflict(cycle_id,fund_id) do update set amount_mxn=infra_allocations.amount_mxn+excluded.amount_mxn returning * into r;return r;
+end $$;
+notify pgrst,'reload schema';
+commit;
