@@ -21094,3 +21094,99 @@ begin
 end $$;
 notify pgrst,'reload schema';
 commit;
+
+begin;
+-- v17.30.75: a separately authorized, irreversible service purge; ordinary deletion stays protected.
+create table if not exists private.infra_purge_files(
+ workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ path text not null, created_at timestamptz not null default now(), primary key(workspace_id,path),
+ check(split_part(path,'/',1)=workspace_id::text)
+);
+create table if not exists private.infra_purge_events(
+ id uuid primary key default gen_random_uuid(), workspace_id uuid not null references public.workspaces(id) on delete cascade,
+ actor_id uuid not null, performed_at timestamptz not null default now(), reason text not null,
+ periods integer not null, payments integer not null, exports integer not null, corrections integer not null
+);
+revoke all on private.infra_purge_files,private.infra_purge_events from public,anon,authenticated;
+alter table private.infra_purge_files enable row level security;
+alter table private.infra_purge_events enable row level security;
+create or replace function private.infra_is_superadmin(w uuid) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select auth.uid() is not null and exists(select 1 from public.workspace_members m where m.workspace_id=w and m.user_id=auth.uid() and m.active and m.role='superadmin')
+$$;
+revoke all on function private.infra_is_superadmin(uuid) from public,anon,authenticated;
+create or replace function private.infra_path_referenced(w uuid,p text) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select exists(select 1 from public.infra_cycles where workspace_id=w and payment_evidence=p)
+ or exists(select 1 from public.infra_funds where workspace_id=w and evidence_path=p)
+ or exists(select 1 from public.infra_corrections q where q.workspace_id=w and (q.snapshot->>'payment_evidence'=p or q.after_snapshot->>'payment_evidence'=p or q.snapshot->>'evidence_path'=p or q.after_snapshot->>'evidence_path'=p))
+$$;
+revoke all on function private.infra_path_referenced(uuid,text) from public,anon,authenticated;
+create or replace function private.infra_purge_storage_ok(p text) returns boolean
+language sql stable security definer set search_path=pg_catalog,public,private,pg_temp as $$
+ select exists(select 1 from private.infra_purge_files q where q.path=p and private.infra_is_superadmin(q.workspace_id) and not private.infra_path_referenced(q.workspace_id,q.path))
+$$;
+revoke all on function private.infra_purge_storage_ok(text) from public,anon;
+grant execute on function private.infra_purge_storage_ok(text) to authenticated;
+-- Physical deletion must use the Storage API, never DELETE FROM storage.objects.
+drop policy if exists infra_purge_evidence on storage.objects;
+create policy infra_purge_evidence on storage.objects for delete to authenticated using(bucket_id='infra-evidence' and private.infra_purge_storage_ok(name));
+-- A queued object cannot be attached again between the SQL purge and Storage cleanup.
+create or replace function private.infra_evidence_validate() returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,storage,pg_temp as $$
+declare v_path text;
+begin
+ if tg_table_name='infra_funds' then v_path:=new.evidence_path;else v_path:=new.payment_evidence;end if;
+ if v_path is not null then
+  if split_part(v_path,'/',1)<>new.workspace_id::text or not exists(select 1 from storage.objects where bucket_id='infra-evidence' and name=v_path) then raise exception 'Comprobante no encontrado en el espacio de trabajo';end if;
+  if exists(select 1 from private.infra_purge_files q where q.workspace_id=new.workspace_id and q.path=v_path) then raise exception 'El comprobante pertenece a un servicio eliminado. Adjunta otro archivo.';end if;
+ end if;
+ return new;
+end $$;
+create or replace function public.infra_purge_service(w uuid,sid uuid,confirm_name text,reason text) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare s public.infra_services; ids uuid[]; texts text[]; paths text[]; n integer; p integer; e integer; q integer; a integer; notices integer; freed numeric;
+begin
+ if not private.infra_is_superadmin(w) then raise exception 'Solo el Superadmin activo del espacio de trabajo puede eliminar definitivamente un servicio' using errcode='42501';end if;
+ if reason is null or length(trim(reason)) not between 1 and 500 then raise exception 'Indica el motivo de la eliminación (máximo 500 caracteres)';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ select * into s from public.infra_services where workspace_id=w and id=sid for update;
+ if s.id is null then raise exception 'Servicio inexistente o ya eliminado';end if;
+ if confirm_name is distinct from s.name then raise exception 'Escribe exactamente el nombre actual del servicio para confirmar';end if;
+ select coalesce(array_agg(c.id),'{}'),count(*)::integer,count(*) filter(where c.paid_on is not null)::integer into ids,n,p from public.infra_cycles c where c.workspace_id=w and c.service_id=sid;
+ texts:=array(select unnest(ids)::text);
+ select coalesce(array_agg(distinct candidate),'{}') into paths from (
+  select payment_evidence candidate from public.infra_cycles where workspace_id=w and service_id=sid
+  union all select snapshot->>'payment_evidence' from public.infra_corrections where workspace_id=w and (service_id=sid or entity_id=any(ids))
+  union all select after_snapshot->>'payment_evidence' from public.infra_corrections where workspace_id=w and (service_id=sid or entity_id=any(ids))
+ ) x where candidate is not null and split_part(candidate,'/',1)=w::text;
+ select coalesce(sum(amount_mxn),0) into freed from public.infra_allocations where workspace_id=w and cycle_id=any(ids);
+ delete from public.infra_allocations where workspace_id=w and cycle_id=any(ids); get diagnostics a=row_count;
+ delete from public.infra_exports where workspace_id=w and cycle_id=any(ids); get diagnostics e=row_count;
+ delete from public.notifications where workspace_id=w and type='infra_due' and (metadata->>'entity_id')=any(texts); get diagnostics notices=row_count;
+ delete from public.infra_corrections where workspace_id=w and (service_id=sid or entity_id=any(ids)); get diagnostics q=row_count;
+ -- Retain independent fund audit entries, but remove references to the purged payment periods.
+ update public.infra_corrections r set allocations=(select coalesce(jsonb_agg(v.item order by v.idx),'[]'::jsonb) from jsonb_array_elements(r.allocations) with ordinality v(item,idx) where not coalesce((v.item->>'cycle_id')=any(texts),false))
+ where r.workspace_id=w and exists(select 1 from jsonb_array_elements(r.allocations) j where (j->>'cycle_id')=any(texts));
+ delete from public.infra_cycles where workspace_id=w and service_id=sid;
+ delete from public.infra_services where workspace_id=w and id=sid;
+ insert into private.infra_purge_files(workspace_id,path) select w,f.path from unnest(paths) f(path) where not private.infra_path_referenced(w,f.path) on conflict do nothing;
+ -- The audit records only the administrative action and counts, not service/payment snapshots.
+ insert into private.infra_purge_events(workspace_id,actor_id,reason,periods,payments,exports,corrections) values(w,auth.uid(),trim(reason),n,p,e,q);
+ return jsonb_build_object('periods',n,'payments',p,'exports',e,'corrections',q,'allocations',a,'notifications',notices,'released_mxn',freed);
+end $$;
+revoke all on function public.infra_purge_service(uuid,uuid,text,text) from public,anon;
+grant execute on function public.infra_purge_service(uuid,uuid,text,text) to authenticated;
+create or replace function public.infra_purge_pending(w uuid) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,storage,pg_temp as $$
+declare paths jsonb;
+begin
+ if not private.infra_is_superadmin(w) then raise exception 'Solo Superadmin' using errcode='42501';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ delete from private.infra_purge_files q where q.workspace_id=w and not exists(select 1 from storage.objects o where o.bucket_id='infra-evidence' and o.name=q.path);
+ select coalesce(jsonb_agg(q.path order by q.created_at,q.path),'[]'::jsonb) into paths from private.infra_purge_files q where q.workspace_id=w and not private.infra_path_referenced(w,q.path);
+ return jsonb_build_object('paths',paths);
+end $$;
+revoke all on function public.infra_purge_pending(uuid) from public,anon;
+grant execute on function public.infra_purge_pending(uuid) to authenticated;
+notify pgrst,'reload schema';
+commit;
