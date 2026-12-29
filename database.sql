@@ -20972,3 +20972,125 @@ begin if auth.uid() is null or not (private.infra_can(w,auth.uid(),true) or exis
  perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));perform private.infra_generate(w);end $$;
 notify pgrst,'reload schema';
 commit;
+
+begin;
+-- v17.30.74: payment/request corrections with separate permissions.
+create or replace function private.infra_action(w uuid,u uuid,k text) returns boolean
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+ select k in ('infra_manage_services','infra_manage_payments','infra_manage_funds','infra_manage_requests','infra_reconcile_funds','infra_delete_services','infra_delete_payments','infra_delete_funds','infra_edit_payments','infra_edit_requests','infra_delete_requests') and (private.member_has_permission(w,u,k) or (k like 'infra_manage_%' or k='infra_reconcile_funds') and private.member_has_permission(w,u,'manage_infrastructure'))
+$$;
+revoke all on function private.infra_action(uuid,uuid,text) from public,anon;
+grant execute on function private.infra_action(uuid,uuid,text) to authenticated,service_role;
+create or replace function private.infra_can(p_workspace uuid,p_user uuid,p_manage boolean default false) returns boolean
+language sql stable security invoker set search_path=pg_catalog,public,private,pg_temp as $$
+ select private.member_has_permission(p_workspace,p_user,'manage_infrastructure') or (not p_manage and (private.member_has_permission(p_workspace,p_user,'view_infrastructure') or exists(select 1 from unnest(array['infra_manage_services','infra_manage_payments','infra_manage_funds','infra_manage_requests','infra_reconcile_funds','infra_delete_services','infra_delete_payments','infra_delete_funds','infra_edit_payments','infra_edit_requests','infra_delete_requests']) k where private.infra_action(p_workspace,p_user,k))))
+$$;
+
+alter table public.infra_corrections add column if not exists operation text not null default 'delete';
+alter table public.infra_corrections add column if not exists after_snapshot jsonb;
+alter table public.infra_corrections add column if not exists released_mxn numeric(16,2);
+alter table public.infra_corrections drop constraint if exists infra_corrections_entity_type_check;
+alter table public.infra_corrections add constraint infra_corrections_entity_type_check check(entity_type in ('payment','fund','service','request'));
+alter policy infra_corrections_read on public.infra_corrections using(
+ private.infra_can(workspace_id,(select auth.uid()),true) or private.infra_action(workspace_id,(select auth.uid()),'infra_delete_payments') or private.infra_action(workspace_id,(select auth.uid()),'infra_delete_funds') or private.infra_action(workspace_id,(select auth.uid()),'infra_delete_services') or private.infra_action(workspace_id,(select auth.uid()),'infra_edit_payments') or private.infra_action(workspace_id,(select auth.uid()),'infra_edit_requests') or private.infra_action(workspace_id,(select auth.uid()),'infra_delete_requests'));
+alter policy infra_evidence_insert on storage.objects with check(bucket_id='infra-evidence' and case when split_part(name,'/',1)~'^[0-9a-fA-F-]{36}$' then (private.infra_action(split_part(name,'/',1)::uuid,(select auth.uid()),'infra_manage_payments') or private.infra_action(split_part(name,'/',1)::uuid,(select auth.uid()),'infra_manage_funds') or private.infra_action(split_part(name,'/',1)::uuid,(select auth.uid()),'infra_edit_payments')) else false end);
+create or replace function public.infra_edit_payment(w uuid,c uuid,a numeric,cur text,fx numeric,paid date,ref text,evidence text,reason text,release_excess boolean default false) returns public.infra_cycles
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare old public.infra_cycles; r public.infra_cycles; apps jsonb; total numeric; applied numeric; excess numeric; remaining numeric; x record; take numeric;
+begin
+ if auth.uid() is null or not private.infra_action(w,auth.uid(),'infra_edit_payments') then raise exception 'Sin permiso para editar pagos' using errcode='42501';end if;
+ if reason is null or length(trim(reason)) not between 1 and 500 then raise exception 'Indica el motivo de la corrección (máximo 500 caracteres)';end if;
+ if cur='MXN' then fx:=1;end if;
+ if a is null or a<=0 or a::text in ('NaN','Infinity','-Infinity') or a<>round(a,2) or cur is null or cur not in ('MXN','USD') or fx is null or fx<=0 or fx<>round(fx,6) or fx::text in ('NaN','Infinity','-Infinity') or paid is null or paid>(now() at time zone 'America/Merida')::date then raise exception 'Monto, moneda, TC y fecha válidos requeridos';end if;
+ if evidence is not null and split_part(evidence,'/',1)<>w::text then raise exception 'Evidencia fuera del workspace';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ select * into old from public.infra_cycles where workspace_id=w and id=c and paid_on is not null for update;
+ if old.id is null then raise exception 'Pago inexistente o ya eliminado';end if;
+ total:=private.infra_mxn(a,cur,fx);
+ select coalesce(sum(amount_mxn),0),coalesce(jsonb_agg(to_jsonb(t)),'[]') into applied,apps from public.infra_allocations t where workspace_id=w and cycle_id=c;
+ excess:=greatest(0,applied-total);remaining:=excess;
+ if excess>0 then
+  if not private.infra_action(w,auth.uid(),'infra_reconcile_funds') then raise exception 'El nuevo importe es menor al fondeo aplicado. Se requiere permiso de conciliación.' using errcode='42501';end if;
+  if not coalesce(release_excess,false) then raise exception 'Confirma la liberación del excedente de fondeo';end if;
+  for x in select id,amount_mxn from public.infra_allocations where workspace_id=w and cycle_id=c order by created_at desc,id desc for update loop
+   exit when remaining<=0;take:=least(remaining,x.amount_mxn);
+   if take=x.amount_mxn then delete from public.infra_allocations where id=x.id and workspace_id=w;else update public.infra_allocations set amount_mxn=amount_mxn-take where id=x.id and workspace_id=w;end if;
+   remaining:=remaining-take;
+  end loop;
+ end if;
+ update public.infra_cycles set paid_amount=a,paid_currency=cur,paid_fx=fx,paid_on=paid,payment_reference=left(coalesce(ref,''),500),payment_evidence=coalesce(evidence,old.payment_evidence) where id=c and workspace_id=w returning * into r;
+ insert into public.infra_corrections(workspace_id,entity_type,entity_id,service_id,reason,removed_by,snapshot,allocations,operation,after_snapshot,released_mxn) values(w,'payment',c,old.service_id,trim(reason),auth.uid(),to_jsonb(old),apps,'edit',to_jsonb(r),excess);
+ return r;
+end $$;
+revoke all on function public.infra_edit_payment(uuid,uuid,numeric,text,numeric,date,text,text,text,boolean) from public,anon;
+grant execute on function public.infra_edit_payment(uuid,uuid,numeric,text,numeric,date,text,text,text,boolean) to authenticated;
+create or replace function public.infra_edit_request(w uuid,c uuid,a numeric,cur text,fx numeric,notes text,reason text) returns public.infra_cycles
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare old public.infra_cycles;r public.infra_cycles;
+begin
+ if auth.uid() is null or not private.infra_action(w,auth.uid(),'infra_edit_requests') then raise exception 'Sin permiso para editar solicitudes' using errcode='42501';end if;
+ if reason is null or length(trim(reason)) not between 1 and 500 then raise exception 'Indica el motivo de la corrección';end if;
+ if cur='MXN' then fx:=1;end if;
+ if a is null or a<=0 or a::text in ('NaN','Infinity','-Infinity') or a<>round(a,2) or cur is null or cur not in ('MXN','USD') or fx is null or fx<=0 or fx<>round(fx,6) or fx::text in ('NaN','Infinity','-Infinity') then raise exception 'Monto, moneda y TC válidos requeridos';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ select * into old from public.infra_cycles where id=c and workspace_id=w and requested_on is not null and paid_on is null for update;
+ if old.id is null then raise exception 'Solicitud inexistente o ya pagada';end if;
+ update public.infra_cycles set request_amount=a,request_currency=cur,request_fx=fx,request_notes=left(coalesce(notes,''),1500) where id=c and workspace_id=w returning * into r;
+ insert into public.infra_corrections(workspace_id,entity_type,entity_id,service_id,reason,removed_by,snapshot,operation,after_snapshot,released_mxn) values(w,'request',c,old.service_id,trim(reason),auth.uid(),to_jsonb(old),'edit',to_jsonb(r),0);
+ return r;
+end $$;
+revoke all on function public.infra_edit_request(uuid,uuid,numeric,text,numeric,text,text) from public,anon;
+grant execute on function public.infra_edit_request(uuid,uuid,numeric,text,numeric,text,text) to authenticated;
+create or replace function public.infra_cancel_request(w uuid,c uuid,reason text) returns uuid
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare old public.infra_cycles;r public.infra_cycles;atic uuid;
+begin
+ if auth.uid() is null or not private.infra_action(w,auth.uid(),'infra_delete_requests') then raise exception 'Sin permiso para cancelar solicitudes' using errcode='42501';end if;
+ if reason is null or length(trim(reason)) not between 1 and 500 then raise exception 'Indica el motivo de la corrección';end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ select * into old from public.infra_cycles where id=c and workspace_id=w and requested_on is not null and paid_on is null for update;
+ if old.id is null then raise exception 'Solicitud inexistente o ya pagada';end if;
+ update public.infra_cycles set requested_on=null,requested_by=null,requested_name=null,required_on=null,request_amount=null,request_currency=null,request_fx=null,request_notes=null where id=c and workspace_id=w returning * into r;
+ insert into public.infra_corrections(workspace_id,entity_type,entity_id,service_id,reason,removed_by,snapshot,operation,after_snapshot,released_mxn) values(w,'request',c,old.service_id,trim(reason),auth.uid(),to_jsonb(old),'delete',to_jsonb(r),0) returning id into atic;
+ return atic;
+end $$;
+revoke all on function public.infra_cancel_request(uuid,uuid,text) from public,anon;
+grant execute on function public.infra_cancel_request(uuid,uuid,text) to authenticated;
+create or replace function private.infra_generate(w uuid default null) returns void language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare scope_id uuid; s record; i int; d date; p date; today date:=(now() at time zone 'America/Merida')::date;
+begin
+ if w is null then
+  for scope_id in select distinct workspace_id from public.infra_services where active order by workspace_id loop
+   perform private.infra_generate(scope_id);
+  end loop;
+  return;
+ end if;
+ perform pg_advisory_xact_lock(hashtextextended('infra-ledger:'||w::text,0));
+ for s in select a.*, coalesce(nullif(b.legal_name,''),b.name) vendor,(select string_agg(x.name,', ' order by x.name) from public.products x where x.id=any(a.product_ids) and x.workspace_id=a.workspace_id) names from public.infra_services a join public.infra_providers b on b.id=a.provider_id and b.workspace_id=a.workspace_id where a.active and (w is null or a.workspace_id=w) loop
+  update public.infra_cycles c set provider_name=s.vendor,service_name=s.name,product_names=coalesce(s.names,''),department=s.department,description=s.description,estimate_amount=s.amount,estimate_currency=s.currency,estimate_fx=s.fx
+  where c.workspace_id=w and c.service_id=s.id and c.paid_on is null and c.requested_on is null and c.due_date>=today and not exists(select 1 from public.infra_exports e where e.cycle_id=c.id) and not exists(select 1 from public.infra_corrections q where q.workspace_id=w and q.entity_id=c.id)
+  and (c.provider_name,c.service_name,c.product_names,c.department,c.description,c.estimate_amount,c.estimate_currency,c.estimate_fx) is distinct from (s.vendor,s.name,coalesce(s.names,''),s.department,s.description,s.amount,s.currency,s.fx);
+  select coalesce(max(cycle_no)+1,0) into i from public.infra_cycles where service_id=s.id;
+  for k in 1..240 loop
+   d:=(s.first_due+make_interval(months=>i*s.months))::date;
+   p:=(s.first_period+make_interval(months=>i*s.months))::date;
+   -- Keep all overdue cycles and one future cycle available.
+   if i>0 and exists(select 1 from public.infra_cycles c where c.service_id=s.id and c.due_date>today and c.paid_on is null) then exit;end if;
+   insert into public.infra_cycles(workspace_id,service_id,cycle_no,period_start,period_end,due_date,provider_name,service_name,product_names,department,description,months,estimate_amount,estimate_currency,estimate_fx)
+   values(s.workspace_id,s.id,i,p,(s.first_period+make_interval(months=>(i+1)*s.months))::date-1,d,s.vendor,s.name,coalesce(s.names,''),s.department,s.description,s.months,s.amount,s.currency,s.fx) on conflict(service_id,cycle_no) do nothing;
+   i:=i+1;exit when d>today;
+  end loop;
+ end loop;
+end $$;
+notify pgrst,'reload schema';
+commit;
+
+begin;
+create or replace function private.infra_service_update_snapshot() returns trigger language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+begin
+ update public.infra_cycles c set provider_name=coalesce(nullif(p.legal_name,''),p.name), service_name=new.name,product_names=coalesce((select string_agg(x.name,', ' order by x.name) from public.products x where x.workspace_id=new.workspace_id and x.id=any(new.product_ids)),''),department=new.department,description=new.description,estimate_amount=new.amount,estimate_currency=new.currency,estimate_fx=new.fx
+ from public.infra_providers p where p.workspace_id=new.workspace_id and p.id=new.provider_id and c.service_id=new.id and c.requested_on is null and c.paid_on is null and c.due_date>=(now() at time zone 'America/Merida')::date and not exists(select 1 from public.infra_exports e where e.cycle_id=c.id) and not exists(select 1 from public.infra_corrections q where q.workspace_id=new.workspace_id and q.entity_id=c.id);
+ return new;
+end $$;
+notify pgrst,'reload schema';
+commit;
