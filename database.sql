@@ -21190,3 +21190,11 @@ revoke all on function public.infra_purge_pending(uuid) from public,anon;
 grant execute on function public.infra_purge_pending(uuid) to authenticated;
 notify pgrst,'reload schema';
 commit;
+
+begin;
+-- Infraestructura: los servicios pueden ser corporativos o transversales sin productos.
+-- El arreglo sigue siendo NOT NULL y la validación de productos del workspace se conserva.
+alter table public.infra_services drop constraint if exists infra_services_product_ids_check;
+alter table public.infra_services alter column product_ids set default '{}'::uuid[];
+notify pgrst,'reload schema';
+commit;
