@@ -21633,3 +21633,9 @@ end $$;
 revoke all on function private.kms_dispatch(uuid,text,jsonb) from public,anon,authenticated,service_role;
 notify pgrst,'reload schema';
 commit;
+-- v17.30.82 · restaurar ejecución del despachador privado por la API invocadora autenticada.
+begin;
+grant execute on function private.kms_dispatch(uuid,text,jsonb) to authenticated;
+revoke execute on function private.kms_dispatch(uuid,text,jsonb) from public,anon,service_role;
+notify pgrst,'reload schema';
+commit;
