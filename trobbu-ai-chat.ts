@@ -161,6 +161,7 @@ Deno.serve(async(req:Request)=>{
   if(path.endsWith('/worker')){const token=req.headers.get('X-Trobbu-Worker')||'';if(!token||!await checked(db.rpc('ai_chat_verify_worker',{p_token:token})))return json({error:'No autorizado'},401);return json(await processSlack(db));}
   const bearer=req.headers.get('Authorization')||'';if(!bearer.startsWith('Bearer '))return json({error:'Sesión requerida'},401);
   const {data,error}=await publicClient().auth.getUser(bearer.slice(7));if(error||!data.user)return json({error:'Sesión inválida'},401);
+    if(!await jiraRequireMfa(bearer.slice(7)))return json({error:'Completa la autenticación en dos pasos'},403);
   const b=await req.json(),w=b.workspace_id,u=data.user.id;if(!uuid(w))return json({error:'Workspace inválido'},400);
   if(b.mode==='permissions')return json({ok:true,can_use_jira:await jiraAllowed(db,w,u)});
   if(b.mode==='status'){const ctx=await context(db,w,u);const link=env('SLACK_TEAM_ID')?await checked(db.from('ai_chat_slack_links').select('slack_user').eq('workspace_id',w).eq('user_id',u).eq('team_id',env('SLACK_TEAM_ID')).maybeSingle()):null;let slack_dm_ready=false;if(configured())try{await slackBot();slack_dm_ready=botIdentity?.imRead===true;}catch{}return json({ok:true,groq_configured:!!key(),slack_configured:configured(),slack_dm_ready,linked:!!link,authorized_sources:ctx.authorized_count,can_use_jira:await jiraAllowed(db,w,u),model:model()});}
@@ -171,3 +172,10 @@ Deno.serve(async(req:Request)=>{
  }catch(e){const err=e instanceof ChatError?e:new ChatError('No fue posible procesar la solicitud.',503);return json({error:err.message},err.status);}
 });
 
+
+// v17.30.79: validate enrolled MFA through the same authenticated Data API guard.
+async function jiraRequireMfa(token:string):Promise<boolean>{
+ const url=Deno.env.get("SUPABASE_URL"),key=Deno.env.get("SUPABASE_ANON_KEY");
+ if(!url||!key||!token)return false;
+ try{const r=await fetch(url+"/rest/v1/rpc/jira_mfa_pre_request",{method:"POST",headers:{apikey:key,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:"{}"});return r.ok;}catch{return false;}
+}

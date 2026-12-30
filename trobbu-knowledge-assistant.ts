@@ -71,6 +71,7 @@ async function giphyClientConfig(req:Request,token:string){
     const client=createClient(Deno.env.get("SUPABASE_URL")!,Deno.env.get("SUPABASE_ANON_KEY")!,{global:{headers:{Authorization:"Bearer "+token}},auth:{persistSession:false,autoRefreshToken:false}});
     const {data:user,error:userError}=await client.auth.getUser(token);
     if(userError||!user.user?.id)return respond({error:"Sesión inválida."},401);
+    if(!await jiraRequireMfa(token))return respond({error:"Completa la autenticación en dos pasos"},403);
     const {data:members,error:memberError}=await client.from("workspace_members").select("workspace_id").eq("user_id",user.user.id).eq("active",true).limit(1);
     if(memberError||!members?.length)return respond({error:"Acceso no autorizado a GIPHY."},403);
     // Explicit opt-in: storing a value in Secrets alone never discloses it to browsers.
@@ -103,6 +104,7 @@ Deno.serve(async(req:Request)=>{
     const client=createClient(Deno.env.get("SUPABASE_URL")!,Deno.env.get("SUPABASE_ANON_KEY")!,{global:{headers:{Authorization:"Bearer "+token}},auth:{persistSession:false,autoRefreshToken:false}});
     const {data:user,error:userError}=await client.auth.getUser(token);
     if(userError||!user.user)throw new Error("Invalid session");
+    if(!await jiraRequireMfa(token))throw new Error("Completa la autenticación en dos pasos");
 
     const [{data:articles,error},{data:categories},departmentResult,requestTypeResult]=await Promise.all([
       client.from("knowledge_articles").select("id,title,summary,content,tags,product_id,module_id,category_id,active_version_id,default_language").eq("workspace_id",workspaceId).eq("status","published").not("active_version_id","is",null).limit(250),
@@ -183,3 +185,10 @@ Deno.serve(async(req:Request)=>{
   }
 });
 
+
+// v17.30.79: validate enrolled MFA through the same authenticated Data API guard.
+async function jiraRequireMfa(token:string):Promise<boolean>{
+ const url=Deno.env.get("SUPABASE_URL"),key=Deno.env.get("SUPABASE_ANON_KEY");
+ if(!url||!key||!token)return false;
+ try{const r=await fetch(url+"/rest/v1/rpc/jira_mfa_pre_request",{method:"POST",headers:{apikey:key,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:"{}"});return r.ok;}catch{return false;}
+}

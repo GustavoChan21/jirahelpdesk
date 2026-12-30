@@ -93,6 +93,7 @@ async function authorize(admin:any,req:Request,body:any){
   if(!token)return {ok:false,status:401,error:"Unauthorized"};
   const {data:u,error:userError}=await admin.auth.getUser(token);
   if(userError||!u.user)return {ok:false,status:401,error:"Invalid session"};
+    if(!await jiraRequireMfa(token))return {ok:false,status:403,error:"Completa la autenticación en dos pasos"};
   const {data:wm,error:memberError}=await admin.from("workspace_members").select("active,role").eq("workspace_id",workspaceId).eq("user_id",u.user.id).maybeSingle();
   if(memberError)throw memberError;
   if(!wm?.active)return {ok:false,status:403,error:"Forbidden"};
@@ -198,3 +199,10 @@ Deno.serve(async(req:Request)=>{
     return out({ok:true,notification_id:n.id,subscriptions:results.length,sent:results.filter(x=>x.status==="sent").length,results});
   }catch(error:any){return out({error:error?.message||String(error)},400)}
 });
+
+// v17.30.79: validate enrolled MFA through the same authenticated Data API guard.
+async function jiraRequireMfa(token:string):Promise<boolean>{
+ const url=Deno.env.get("SUPABASE_URL"),key=Deno.env.get("SUPABASE_ANON_KEY");
+ if(!url||!key||!token)return false;
+ try{const r=await fetch(url+"/rest/v1/rpc/jira_mfa_pre_request",{method:"POST",headers:{apikey:key,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:"{}"});return r.ok;}catch{return false;}
+}

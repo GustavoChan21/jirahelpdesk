@@ -21327,3 +21327,158 @@ revoke all on function public.kms_api(uuid,text,jsonb) from public,anon,authenti
 grant execute on function public.kms_api(uuid,text,jsonb) to authenticated;
 notify pgrst,'reload schema';
 commit;
+
+-- v17.30.79: TOTP login + KMS fresh verification
+begin;
+create or replace function private.jira_mfa_ok() returns boolean
+language sql stable security definer set search_path=pg_catalog,auth,pg_temp as $$
+ select auth.uid() is not null and (coalesce(auth.jwt()->>'aal','')='aal2' or not exists(select 1 from auth.mfa_factors where user_id=auth.uid() and status='verified' and factor_type='totp'))
+$$;
+revoke all on function private.jira_mfa_ok() from public,anon,authenticated,service_role;
+grant execute on function private.jira_mfa_ok() to authenticated;
+create or replace function public.jira_mfa_pre_request() returns void
+language plpgsql security invoker set search_path=pg_catalog,private,pg_temp as $$
+begin
+ if auth.jwt()->>'role'='authenticated' and not private.jira_mfa_ok() then
+  raise exception 'Completa la autenticación en dos pasos' using errcode='42501';
+ end if;
+end $$;
+revoke all on function public.jira_mfa_pre_request() from public;
+grant execute on function public.jira_mfa_pre_request() to authenticated,anon,service_role;
+do $$ begin
+ if exists(select 1 from pg_roles where rolname='authenticator' and exists(select 1 from unnest(rolconfig) x where x like 'pgrst.db_pre_request=%' and x<>'pgrst.db_pre_request=public.jira_mfa_pre_request')) then
+  raise exception 'Ya existe un pre-request: integrar antes de migrar';
+ end if;
+ alter role authenticator set pgrst.db_pre_request='public.jira_mfa_pre_request';
+end $$;
+-- Restrictive policies also cover authenticated Realtime and private Storage operations.
+do $$ declare r record;begin
+ for r in select n.nspname s,c.relname t from pg_class c join pg_namespace n on n.oid=c.relnamespace where c.relrowsecurity and c.relkind in ('r','p') and (n.nspname='public' or (n.nspname='storage' and c.relname='objects')) loop
+  execute format('drop policy if exists jira_mfa_enrolled_required on %I.%I',r.s,r.t);
+  execute format('create policy jira_mfa_enrolled_required on %I.%I as restrictive for all to authenticated using ((select private.jira_mfa_ok())) with check ((select private.jira_mfa_ok()))',r.s,r.t);
+ end loop;
+end $$;
+create table if not exists private.kms_mfa_sessions(
+ workspace_id uuid not null,user_id uuid not null,auth_session uuid not null,
+ prepared_at bigint,last_totp bigint not null default 0,proof uuid,expires_at timestamptz,
+ primary key(workspace_id,user_id,auth_session)
+);
+alter table private.kms_mfa_sessions enable row level security;
+revoke all on private.kms_mfa_sessions from public,anon,authenticated,service_role;
+-- Return only the actual TOTP verification time from the signed Auth JWT.
+create or replace function private.kms_totp_time() returns bigint
+language sql stable security definer set search_path=pg_catalog,auth,pg_temp as $$
+ select case when auth.jwt()->>'aal'='aal2' and exists(select 1 from auth.mfa_factors where user_id=auth.uid() and status='verified' and factor_type='totp')
+ then coalesce((select max((v->>'timestamp')::bigint) from jsonb_array_elements(coalesce(auth.jwt()->'amr','[]'::jsonb)) v where v->>'method'='totp' and v->>'timestamp' ~ '^[0-9]{1,15}$'),0) else 0 end
+$$;
+revoke all on function private.kms_totp_time() from public,anon,authenticated,service_role;
+create or replace function private.kms_dispatch(w uuid,op text,p jsonb) returns jsonb
+language plpgsql security definer set search_path=pg_catalog,public,private,pg_temp as $$
+declare u uuid:=auth.uid(); cfg private.kms_config%rowtype; admin boolean; owner boolean; cid uuid; rec private.kms_credentials%rowtype; ids uuid[]; rows jsonb; item jsonb; c text; cover_data text; label_data text; n integer; sid uuid; stamp bigint; nowsec bigint; proof_id uuid; ms private.kms_mfa_sessions%rowtype;
+begin
+ if op='access' then return jsonb_build_object('allowed',u is not null and private.kms_allowed(w,u));end if;
+ if u is null or not private.kms_allowed(w,u) then raise exception 'Sin acceso a KMS' using errcode='42501'; end if;
+ admin:=exists(select 1 from public.workspace_members m where m.workspace_id=w and m.user_id=u and m.active and m.role='superadmin');
+ -- Serialize writes and protect the rotation snapshot from concurrent changes.
+ perform pg_advisory_xact_lock(hashtextextended('kms:'||w::text,0));
+ select * into cfg from private.kms_config where workspace_id=w;
+ owner:=admin and cfg.owner_id=u;
+ stamp:=private.kms_totp_time(); nowsec:=floor(extract(epoch from clock_timestamp())); sid:=nullif(auth.jwt()->>'session_id','')::uuid;
+ if op='status' then
+  return jsonb_build_object('configured',cfg.workspace_id is not null,'manage',coalesce(owner,false) or (admin and cfg.workspace_id is null),'mfa',stamp>0,'salt',case when stamp>0 then cfg.salt end,'verifier',case when stamp>0 then cfg.verifier end,'revision',cfg.revision);
+ end if;
+ if stamp<=0 or sid is null then raise exception 'KMS requiere autenticación TOTP verificada' using errcode='42501';end if;
+ if op='close' then
+  update private.kms_mfa_sessions set proof=null,expires_at=null,prepared_at=null where workspace_id=w and user_id=u and auth_session=sid and proof::text=p->>'proof';
+  return jsonb_build_object('ok',true);
+ end if;
+ if op='prepare' then
+  if cfg.workspace_id is null then raise exception 'KMS aún no está configurado';end if;
+  delete from private.kms_mfa_sessions where expires_at<now()-interval '1 day' and prepared_at<nowsec-86400;
+  insert into private.kms_mfa_sessions(workspace_id,user_id,auth_session,prepared_at) values(w,u,sid,nowsec)
+   on conflict(workspace_id,user_id,auth_session) do update set prepared_at=excluded.prepared_at,proof=null,expires_at=null;
+  return jsonb_build_object('ok',true);
+ end if;
+ if op='begin' then
+  select * into ms from private.kms_mfa_sessions where workspace_id=w and user_id=u and auth_session=sid for update;
+  if not found or ms.prepared_at is null or stamp<=ms.prepared_at or stamp<=ms.last_totp or stamp<nowsec-120 or stamp>nowsec+10 then raise exception 'Verifica un código TOTP nuevo para abrir la bóveda' using errcode='42501';end if;
+  proof_id:=gen_random_uuid();
+  update private.kms_mfa_sessions set last_totp=stamp,prepared_at=null,proof=proof_id,expires_at=now()+interval '12 hours' where workspace_id=w and user_id=u and auth_session=sid;
+  insert into private.kms_events(workspace_id,actor_id,action) values(w,u,'mfa_unlock');
+  return jsonb_build_object('proof',proof_id);
+ end if;
+ if op in ('list','read','save','delete') and not exists(select 1 from private.kms_mfa_sessions where workspace_id=w and user_id=u and auth_session=sid and proof::text=p->>'proof' and expires_at>now()) then
+  raise exception 'Abre la bóveda con una verificación TOTP nueva' using errcode='42501';
+ end if;
+ if op='setup' then
+  if not admin or cfg.workspace_id is not null then raise exception 'Solo el superadmin propietario puede configurar KMS' using errcode='42501';end if;
+  if coalesce(p->>'salt','') !~ '^[A-Za-z0-9+/]{43}=$' or not private.kms_cipher_valid(p->>'verifier') then raise exception 'Formato de cifrado inválido';end if;
+  insert into private.kms_config(workspace_id,owner_id,salt,verifier) values(w,u,p->>'salt',p->>'verifier');
+  insert into private.kms_events(workspace_id,actor_id,action) values(w,u,'setup');
+  return jsonb_build_object('ok',true);
+ end if;
+ if cfg.workspace_id is null then raise exception 'KMS aún no está configurado';end if;
+ if op='list' then
+  return coalesce((select jsonb_agg(jsonb_build_object('id',e.id,'label',e.label,'cover',e.cover,'updated_at',e.updated_at,'allowed',case when owner then to_jsonb(e.allowed) else null end) order by lower(e.label),e.id) from private.kms_credentials e where e.workspace_id=w and (owner or u=any(e.allowed))),'[]'::jsonb);
+ end if;
+ if op='read' then
+  cid:=(p->>'id')::uuid;
+  select * into rec from private.kms_credentials e where e.workspace_id=w and e.id=cid and (owner or u=any(e.allowed));
+  if not found then raise exception 'Sin acceso a esta credencial' using errcode='42501';end if;
+  if coalesce((p->>'revision')::bigint,-1)<>cfg.revision then raise exception 'KMS cambió. Vuelve a desbloquear.';end if;
+  insert into private.kms_events(workspace_id,actor_id,action,credential_id) values(w,u,'cipher_requested',cid);
+  return jsonb_build_object('cipher',rec.cipher);
+ end if;
+ if not coalesce(owner,false) then raise exception 'Solo el superadmin propietario puede administrar KMS' using errcode='42501';end if;
+ if op='members' then
+  return coalesce((select jsonb_agg(jsonb_build_object('id',m.user_id,'eligible',private.kms_allowed(w,m.user_id))) from public.workspace_members m where m.workspace_id=w and m.active),'[]'::jsonb);
+ end if;
+ if op='grant' then
+  if coalesce((p->>'revision')::bigint,-1)<>cfg.revision then raise exception 'KMS cambió. Actualiza la configuración.';end if;
+  select coalesce(array_agg(distinct v::uuid),'{}') into ids from jsonb_array_elements_text(coalesce(p->'allowed','[]'::jsonb)) x(v);
+  if exists(select 1 from unnest(ids) x where not exists(select 1 from public.workspace_members m where m.workspace_id=w and m.user_id=x and m.active)) then raise exception 'Selecciona miembros activos';end if;
+  delete from private.kms_members where workspace_id=w and not(user_id=any(ids));
+  insert into private.kms_members(workspace_id,user_id) select w,x from unnest(ids) x where x<>u on conflict do nothing;
+  -- Revocation is permanent for existing item ACLs (regrant does not restore them).
+  update private.kms_credentials set allowed=array(select x from unnest(allowed) x where x=any(ids)) where workspace_id=w;
+  update private.kms_config set revision=revision+1,updated_at=now() where workspace_id=w;
+  insert into private.kms_events(workspace_id,actor_id,action) values(w,u,'grant');
+  return jsonb_build_object('ok',true);
+ end if;
+ if op='events' then
+  return coalesce((select jsonb_agg(to_jsonb(e) order by created_at desc) from (select id,actor_id,action,credential_id,created_at from private.kms_events where workspace_id=w order by created_at desc limit 100) e),'[]'::jsonb);
+ end if;
+ if coalesce((p->>'revision')::bigint,-1)<>cfg.revision then raise exception 'KMS cambió. Actualiza e introduce nuevamente la contraseña maestra.';end if;
+ if op='snapshot' then
+  return coalesce((select jsonb_agg(jsonb_build_object('id',e.id,'cipher',e.cipher)) from private.kms_credentials e where e.workspace_id=w),'[]'::jsonb);
+ elsif op='save' then
+  cid:=(p->>'id')::uuid; label_data:=trim(p->>'label'); c:=p->>'cipher'; cover_data:=nullif(p->>'cover','');
+  if cid is null or coalesce(length(label_data),0) not between 1 and 180 or not private.kms_cipher_valid(c) then raise exception 'Credencial inválida';end if;
+  if cover_data is not null and (length(cover_data)>400000 or cover_data !~ '^data:image/jpeg;base64,[A-Za-z0-9+/]+={0,2}$') then raise exception 'Portada inválida';end if;
+  select coalesce(array_agg(distinct v::uuid),'{}') into ids from jsonb_array_elements_text(coalesce(p->'allowed','[]'::jsonb)) x(v);
+  if exists(select 1 from unnest(ids) x where not private.kms_allowed(w,x)) then raise exception 'Selecciona usuarios activos con permiso KMS';end if;
+  insert into private.kms_credentials(workspace_id,id,label,cover,cipher,allowed) values(w,cid,label_data,cover_data,c,ids)
+  on conflict(workspace_id,id) do update set label=excluded.label,cover=excluded.cover,cipher=excluded.cipher,allowed=excluded.allowed,updated_at=now();
+ elsif op='delete' then
+  cid:=(p->>'id')::uuid; delete from private.kms_credentials where workspace_id=w and id=cid;
+  if not found then raise exception 'Credencial no encontrada';end if;
+ elsif op='rotate' then
+  if coalesce(p->>'salt','') !~ '^[A-Za-z0-9+/]{43}=$' or not private.kms_cipher_valid(p->>'verifier') then raise exception 'Formato de cifrado inválido';end if;
+  rows:=p->'rows'; if jsonb_typeof(rows) is distinct from 'array' then raise exception 'Rotación incompleta';end if;
+  select count(*) into n from private.kms_credentials where workspace_id=w;
+  if jsonb_array_length(rows)<>n or (select count(distinct x->>'id') from jsonb_array_elements(rows) x)<>n then raise exception 'Rotación incompleta';end if;
+  for item in select * from jsonb_array_elements(rows) loop
+   if not private.kms_cipher_valid(item->>'cipher') then raise exception 'Cifrado inválido';end if;
+   update private.kms_credentials set cipher=item->>'cipher' where workspace_id=w and id=(item->>'id')::uuid;
+   if not found then raise exception 'Rotación incompleta';end if;
+  end loop;
+  update private.kms_config set salt=p->>'salt',verifier=p->>'verifier' where workspace_id=w;
+ else raise exception 'Operación KMS inválida';end if;
+ update private.kms_config set revision=revision+1,updated_at=now() where workspace_id=w;
+ insert into private.kms_events(workspace_id,actor_id,action,credential_id) values(w,u,op,cid);
+ return jsonb_build_object('ok',true);
+end $$;
+
+notify pgrst,'reload schema';
+notify pgrst,'reload config';
+commit;

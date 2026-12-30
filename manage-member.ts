@@ -39,6 +39,7 @@ Deno.serve(async(req:Request)=>{
     const admin=createClient(Deno.env.get("SUPABASE_URL")!,Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,{auth:{autoRefreshToken:false,persistSession:false}});
     const {data:userData,error:userError}=await admin.auth.getUser(token);
     if(userError||!userData.user)throw new Error("Invalid session");
+    if(!await jiraRequireMfa(token))throw new Error("Completa la autenticación en dos pasos");
     const body=await req.json();
     const workspaceId=String(body.workspace_id||"");
     const targetUserId=String(body.user_id||"");
@@ -179,3 +180,10 @@ Deno.serve(async(req:Request)=>{
     return new Response(JSON.stringify({error:message}),{status:400,headers:{...cors,"Content-Type":"application/json"}});
   }
 });
+
+// v17.30.79: validate enrolled MFA through the same authenticated Data API guard.
+async function jiraRequireMfa(token:string):Promise<boolean>{
+ const url=Deno.env.get("SUPABASE_URL"),key=Deno.env.get("SUPABASE_ANON_KEY");
+ if(!url||!key||!token)return false;
+ try{const r=await fetch(url+"/rest/v1/rpc/jira_mfa_pre_request",{method:"POST",headers:{apikey:key,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:"{}"});return r.ok;}catch{return false;}
+}
